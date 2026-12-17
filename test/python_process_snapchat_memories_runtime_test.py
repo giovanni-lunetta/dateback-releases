@@ -366,9 +366,9 @@ class ProcessSnapchatMemoriesRuntimeTests(unittest.TestCase):
             leftovers = [name for name in os.listdir(temp_dir) if name != "memory.mp4"]
             self.assertEqual(leftovers, [])
 
-    def test_stamp_video_creation_time_ignores_non_mp4_paths(self):
+    def test_stamp_video_creation_time_ignores_non_video_paths(self):
         with tempfile.TemporaryDirectory() as temp_dir:
-            other_path = os.path.join(temp_dir, "memory.mov")
+            other_path = os.path.join(temp_dir, "memory.jpg")
             Path(other_path).write_bytes(b"original-bytes")
 
             with mock.patch.object(psm.subprocess, "run") as run_mock:

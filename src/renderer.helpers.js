@@ -83,9 +83,10 @@
         return { args, runModeFlags };
     }
 
-    function computePauseAfterBatchState({ computerEnabled, isProcessing, pauseAfterBatchChecked }) {
+    function computePauseAfterBatchState({ computerEnabled, isProcessing, stoppedByUser = false, pauseAfterBatchChecked }) {
+        const controlsLocked = !!isProcessing || !!stoppedByUser;
         return {
-            pauseAfterBatchDisabled: !computerEnabled || isProcessing,
+            pauseAfterBatchDisabled: !computerEnabled || controlsLocked,
             shouldUncheckPauseAfterBatch: !computerEnabled && !!pauseAfterBatchChecked
         };
     }
@@ -115,7 +116,7 @@
         }
 
         if (isPauseAfterBatchMode) {
-            const filesNeeded = Math.min(count, 1000);
+            const filesNeeded = Math.min(count, 500);
             const requiredBytes = filesNeeded * avgFileBytes;
             return {
                 estimateKind: 'MANUAL',
@@ -560,10 +561,12 @@
     function computeModeVisibilityState({
         mode,
         isProcessing,
+        stoppedByUser = false,
         pauseAfterBatchChecked,
         advancedOpen,
         diskUsageMode
     }) {
+        const controlsLocked = !!isProcessing || !!stoppedByUser;
         const cloudEnabled = mode === 'CLOUD';
         const computerEnabled = mode === 'COMPUTER';
         const manualMode = diskUsageMode === 'manual';
@@ -571,6 +574,7 @@
         const pauseAfterBatchState = computePauseAfterBatchState({
             computerEnabled,
             isProcessing,
+            stoppedByUser,
             pauseAfterBatchChecked
         });
 
@@ -589,8 +593,8 @@
             showCacheAutoHint: cloudEnabled && !manualMode && advancedOpen,
             showAutoCachePreview: cloudEnabled && !manualMode && advancedOpen,
             shouldHideCacheLowSpaceWarning: !cloudEnabled || manualMode || !advancedOpen,
-            disableComputerModeCheckbox: isProcessing,
-            disableCloudModeCheckbox: isProcessing,
+            disableComputerModeCheckbox: controlsLocked,
+            disableCloudModeCheckbox: controlsLocked,
             computerCardSelected: computerEnabled,
             cloudCardSelected: cloudEnabled,
             computerModeDescriptionHidden: cloudEnabled,

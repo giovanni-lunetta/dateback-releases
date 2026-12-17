@@ -3,16 +3,21 @@ name: Build Windows Binary
 on:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   build:
     runs-on: windows-latest
+    permissions:
+      contents: read
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Set up Python 3.10 (x64)
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.10"
           architecture: "x64"
@@ -25,15 +30,45 @@ jobs:
       - name: Build memory-organizer.exe
         run: python -m PyInstaller memory-organizer-win.spec --noconfirm
 
-      - name: Verify binary architecture
+      - name: Verify binary architecture and checksum
+        shell: pwsh
         run: |
-          $info = & ".\dist\memory-organizer.exe" --help 2>&1 | Out-String
-          Write-Host "Binary executed successfully"
-          $fileType = (Get-Item ".\dist\memory-organizer.exe").Extension
-          Write-Host "Extension: $fileType"
+          $exePath = ".\dist\memory-organizer.exe"
+          if (-not (Test-Path $exePath)) {
+            throw "Expected binary not found at $exePath"
+          }
+
+          $info = & $exePath --help 2>&1 | Out-String
+          if ($LASTEXITCODE -ne 0) {
+            Write-Host $info
+            throw "Binary --help exited with code $LASTEXITCODE"
+          }
+          Write-Host "Binary executed successfully (--help exit code 0)"
+
+          # Verify PE header Machine == 0x8664 (IMAGE_FILE_MACHINE_AMD64)
+          $bytes = [System.IO.File]::ReadAllBytes((Resolve-Path $exePath))
+          if ($bytes.Length -lt 64 -or $bytes[0] -ne 0x4D -or $bytes[1] -ne 0x5A) {
+            throw "Invalid DOS MZ header"
+          }
+          $peOffset = [System.BitConverter]::ToInt32($bytes, 0x3C)
+          if ($peOffset -lt 0 -or ($peOffset + 6) -gt $bytes.Length) {
+            throw "Invalid PE header offset: $peOffset"
+          }
+          $peSig = [System.BitConverter]::ToUInt32($bytes, $peOffset)
+          if ($peSig -ne 0x00004550) {
+            throw ("Invalid PE signature: 0x{0:X8}" -f $peSig)
+          }
+          $machine = [System.BitConverter]::ToUInt16($bytes, $peOffset + 4)
+          Write-Host ("PE Machine: 0x{0:X4}" -f $machine)
+          if ($machine -ne 0x8664) {
+            throw ("Expected x64 PE machine 0x8664, got 0x{0:X4}" -f $machine)
+          }
+
+          $hash = (Get-FileHash -Path $exePath -Algorithm SHA256).Hash
+          Write-Host "SHA256: $hash"
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: memory-organizer-windows-x64
           path: dist/memory-organizer.exe

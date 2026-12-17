@@ -8,10 +8,13 @@ def parse_batch_folder_number(batch_folder):
     """Convert a Batch_XX folder name into a zero-based batch index."""
     if not isinstance(batch_folder, str) or not batch_folder.startswith('Batch_'):
         return None
-    try:
-        return int(batch_folder.split('_', 1)[1]) - 1
-    except (IndexError, ValueError):
+    suffix = batch_folder.split('_', 1)[1]
+    if not suffix.isdigit():
         return None
+    num = int(suffix)
+    if num < 1:
+        return None
+    return num - 1
 
 
 def is_countable_staged_media(path_value):
@@ -83,12 +86,9 @@ def scan_existing_batch_root(batch_root, batch_size):
     batch_folders = sorted(
         [
             name for name in batch_names
-            if os.path.isdir(os.path.join(batch_root, name))
+            if parse_batch_folder_number(name) is not None and os.path.isdir(os.path.join(batch_root, name))
         ],
-        key=lambda name: (
-            parse_batch_folder_number(name) is None,
-            parse_batch_folder_number(name) if parse_batch_folder_number(name) is not None else name
-        )
+        key=lambda name: parse_batch_folder_number(name)
     )
     scan_result["batch_folders"] = batch_folders
 
@@ -100,8 +100,12 @@ def scan_existing_batch_root(batch_root, batch_size):
                 scan_result["highest_existing_batch_num"] = batch_num
 
         batch_path = os.path.join(batch_root, batch_folder)
+        try:
+            batch_entries = os.listdir(batch_path)
+        except OSError:
+            continue
         files_in_batch = len([
-            name for name in os.listdir(batch_path)
+            name for name in batch_entries
             if os.path.isfile(os.path.join(batch_path, name)) and is_countable_staged_media(os.path.join(batch_path, name))
         ])
         scan_result["existing_batch_files"] += files_in_batch
@@ -178,7 +182,7 @@ def scan_existing_batch_roots(staging_root, destination_root, batch_size, comple
 
         batch_folders = [
             name for name in batch_names
-            if os.path.isdir(os.path.join(batch_root, name))
+            if parse_batch_folder_number(name) is not None and os.path.isdir(os.path.join(batch_root, name))
         ]
 
         for batch_folder in batch_folders:
@@ -206,7 +210,7 @@ def scan_existing_batch_roots(staging_root, destination_root, batch_size, comple
 
         batch_folders = [
             name for name in batch_names
-            if os.path.isdir(os.path.join(batch_root, name))
+            if parse_batch_folder_number(name) is not None and os.path.isdir(os.path.join(batch_root, name))
         ]
 
         for batch_folder in batch_folders:

@@ -204,3 +204,36 @@ test('local-only agent docs are not tracked in the public app repo', () => {
 
     assert.deepEqual(tracked, []);
 });
+
+test('production and QA builds enable hardened Electron fuses and minimal inherited entitlements', () => {
+    const qaBuildConfig = require(path.join(root, 'build', 'qa-build.json'));
+    const expectedFuses = {
+        runAsNode: false,
+        enableNodeOptionsEnvironmentVariable: false,
+        enableNodeCliInspectArguments: false,
+        enableEmbeddedAsarIntegrityValidation: true,
+        onlyLoadAppFromAsar: true,
+        enableCookieEncryption: true
+    };
+
+    assert.deepEqual(packageJson.build.electronFuses, expectedFuses);
+    assert.deepEqual(qaBuildConfig.electronFuses, expectedFuses);
+    assert.equal(packageJson.build.asarUnpack, undefined);
+    assert.equal(qaBuildConfig.asarUnpack, undefined);
+    assert.equal(packageJson.build.mac.entitlementsInherit, 'build/entitlements.inherit.mac.plist');
+    assert.equal(qaBuildConfig.mac.entitlementsInherit, 'build/entitlements.inherit.mac.plist');
+
+    const inheritPlist = fs.readFileSync(path.join(root, 'build', 'entitlements.inherit.mac.plist'), 'utf8');
+    assert.doesNotMatch(inheritPlist, /<key>com\.apple\.security\.cs\.allow-unsigned-executable-memory<\/key>/);
+    assert.match(inheritPlist, /<key>com\.apple\.security\.cs\.allow-jit<\/key>/);
+    assert.match(inheritPlist, /<key>com\.apple\.security\.cs\.disable-library-validation<\/key>/);
+});
+
+test('Windows worker workflow sets read-only permissions, verifies exit code, PE machine, and SHA256', () => {
+    const workflow = fs.readFileSync(path.join(root, '.github', 'workflows', 'build-win-binary.yml'), 'utf8');
+
+    assert.match(workflow, /permissions:\s*\n\s*contents:\s*read/);
+    assert.match(workflow, /\$LASTEXITCODE/);
+    assert.match(workflow, /0x8664/);
+    assert.match(workflow, /Get-FileHash.*SHA256/);
+});

@@ -7,7 +7,7 @@
   "scripts": {
     "start": "env -u ELECTRON_RUN_AS_NODE electron .",
     "test": "node --test",
-    "check": "node --check main.js && node --check preload.js && node --check src/renderer.js && node --check src/renderer.helpers.js && python3 -m py_compile python/*.py",
+    "check": "node --check main.js && node --check preload.js && node --check src/main/zipInspector.js && node --check src/main/lineBuffer.js && node --check src/main/security/paths.js && node --check src/main/security/urls.js && node --check src/renderer.js && node --check src/renderer.helpers.js && python3 -m py_compile python/*.py",
     "test:all": "npm run check && npm test",
     "build:binary:arm64": "python3 -m PyInstaller memory-organizer.spec --noconfirm && cp dist/memory-organizer assets/bin/mac-arm64/memory-organizer",
     "build:binary:x64": "python3 -m PyInstaller memory-organizer-x64.spec --noconfirm && cp dist/memory-organizer assets/bin/mac-x64/memory-organizer",
@@ -47,7 +47,7 @@
       "hardenedRuntime": true,
       "gatekeeperAssess": false,
       "entitlements": "build/entitlements.mac.plist",
-      "entitlementsInherit": "build/entitlements.mac.plist",
+      "entitlementsInherit": "build/entitlements.inherit.mac.plist",
       "notarize": true,
       "extendInfo": {
         "NSDownloadsFolderUsageDescription": "DateBack searches your Downloads folder to find your Snapchat export ZIP file automatically.",
@@ -117,9 +117,14 @@
       "licenses/**/*",
       "THIRD_PARTY_NOTICES.txt"
     ],
-    "asarUnpack": [
-      "assets/bin/**/*"
-    ],
+    "electronFuses": {
+      "runAsNode": false,
+      "enableNodeOptionsEnvironmentVariable": false,
+      "enableNodeCliInspectArguments": false,
+      "enableEmbeddedAsarIntegrityValidation": true,
+      "onlyLoadAppFromAsar": true,
+      "enableCookieEncryption": true
+    },
     "dmg": {
       "sign": true
     }

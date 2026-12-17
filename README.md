@@ -2,7 +2,7 @@
 
 **Restore the original dates on your Snapchat Memories.**
 
-Snapchat exports overwrite the "Date Taken" metadata on every photo and video with the export date. DateBack fixes that — processing your export locally on your Mac, restoring the real timestamps, and organizing everything into dated folders.
+Snapchat exports overwrite the "Date Taken" metadata on every photo and video with the export date. DateBack fixes that — processing your export locally on your Mac or Windows PC, restoring the real timestamps, and organizing everything into dated folders.
 
 ## Download
 

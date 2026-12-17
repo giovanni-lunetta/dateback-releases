@@ -32,11 +32,14 @@ const MAX_QUEUE_SIZE = 1000; // Max pending log entries
 
 class Logger {
     constructor(source = 'main') {
-        this.source = source;
+        this.source = (typeof source === 'string' && source.trim())
+            ? source.trim().replace(/[^a-zA-Z0-9_-]/g, '_')
+            : 'main';
         this.logDir = path.join(app.getPath('userData'), 'logs');
         this.writeStream = null;
         this.queue = [];
         this.isWriting = false;
+        this.closed = false;
         this.currentWritePromise = null;
         this.currentLogPath = null;
         this.currentPartNumber = 1;
@@ -57,29 +60,40 @@ class Logger {
     }
 
     /**
-     * Initialize write stream for current log file
+     * Find an available log file part under MAX_LOG_FILE_SIZE and open write stream
      */
     initializeWriteStream() {
-        this.currentLogPath = this.getCurrentLogPath();
-
-        // Check if file exists and get its size
-        if (fs.existsSync(this.currentLogPath)) {
-            const stats = fs.statSync(this.currentLogPath);
-            this.currentFileSize = stats.size;
-
-            // If current file is already over limit, start with .part2
-            if (this.currentFileSize >= MAX_LOG_FILE_SIZE) {
-                this.currentPartNumber = 2;
-                this.currentLogPath = this.getCurrentLogPath();
-                this.currentFileSize = fs.existsSync(this.currentLogPath) ?
-                    fs.statSync(this.currentLogPath).size : 0;
-            }
-        }
-
+        this.selectAvailableLogPart();
         this.writeStream = fs.createWriteStream(this.currentLogPath, { flags: 'a' });
         this.writeStream.on('error', (error) => {
             console.error('Log write stream error:', error);
         });
+    }
+
+    /**
+     * Advance part number until currentLogPath is under MAX_LOG_FILE_SIZE
+     */
+    selectAvailableLogPart() {
+        const MAX_PARTS = 1000;
+        this.currentLogPath = this.getCurrentLogPath();
+        this.currentFileSize = 0;
+
+        while (this.currentPartNumber < MAX_PARTS && fs.existsSync(this.currentLogPath)) {
+            let stats;
+            try {
+                stats = fs.lstatSync(this.currentLogPath);
+            } catch {
+                break;
+            }
+            if (!stats.isFile() || stats.size >= MAX_LOG_FILE_SIZE) {
+                this.currentPartNumber++;
+                this.currentLogPath = this.getCurrentLogPath();
+                this.currentFileSize = 0;
+            } else {
+                this.currentFileSize = stats.size;
+                break;
+            }
+        }
     }
 
     /**
@@ -92,33 +106,66 @@ class Logger {
     }
 
     /**
-     * Enhanced path redaction - removes ALL absolute paths
-     * - macOS/Linux: /Users/*, /home/*, /Applications/*, etc.
+     * Enhanced privacy redaction - removes ALL absolute paths, URLs (userinfo/query/fragment),
+     * email addresses, bearer/auth tokens, and media filenames.
+     * - macOS/Linux: /Users/*, /home/*, /Applications/*, etc. (case-insensitive, spaces supported)
      * - Windows: C:\Users\*, D:\*, etc.
      */
     redactPath(str) {
         if (typeof str !== 'string') return str;
 
-        // macOS/Linux absolute paths (anything starting with /)
-        str = str.replace(/\/Users\/[^/\s]+/g, '~');
-        str = str.replace(/\/home\/[^/\s]+/g, '~');
-        str = str.replace(/\/Applications\/[^\s]+/g, '<app-path>');
-        str = str.replace(/\/Library\/[^\s]+/g, '<library-path>');
-        str = str.replace(/\/private\/[^\s]+/g, '<private-path>');
+        // Authorization headers and Bearer/Basic/Token credentials
+        str = str.replace(/\b(Authorization\s*:\s*)(?:Bearer|Basic|Token)?\s*[^\r\n,;]+/gi, '$1<redacted>');
+        str = str.replace(/\b(Bearer|Basic|Token)\s+[A-Za-z0-9\-._~+/]+=*/gi, '$1 <redacted>');
+
+        // URLs: strip userinfo (user:pass@), query strings (?...), and fragments (#...)
+        str = str.replace(/https?:\/\/[^\s"'<>()]+/gi, (rawUrl) => {
+            const trailingMatch = rawUrl.match(/[.,;:!?]+$/);
+            const trailing = trailingMatch ? trailingMatch[0] : '';
+            const candidate = trailing ? rawUrl.slice(0, -trailing.length) : rawUrl;
+            try {
+                const parsed = new URL(candidate);
+                const hadQueryOrHash = Boolean(parsed.search || parsed.hash);
+                const base = `${parsed.protocol}//${parsed.host}${parsed.pathname}`;
+                return (hadQueryOrHash ? `${base}?<redacted>` : base) + trailing;
+            } catch {
+                // Fallback regex strip for malformed URLs
+                const stripped = candidate
+                    .replace(/^(https?:\/\/)[^/@\s]+@/i, '$1')
+                    .replace(/[?#].*$/, '?<redacted>');
+                return stripped + trailing;
+            }
+        });
+
+        // Email addresses
+        str = str.replace(/\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g, '<redacted-email>');
+
+        // macOS/Linux home paths (handle spaces in usernames when followed by '/', and case-insensitive /users/)
+        str = str.replace(/\/Users\/[^/\r\n"'`<>|]+(?=\/)/gi, '~');
+        str = str.replace(/\/Users\/[^/\s"'`<>|]+/gi, '~');
+        str = str.replace(/\/home\/[^/\r\n"'`<>|]+(?=\/)/gi, '~');
+        str = str.replace(/\/home\/[^/\s"'`<>|]+/gi, '~');
+
+        str = str.replace(/\/Applications\/[^\r\n"'`<>|]+?(?=\s+[a-z0-9_-]+=|\s*$|\r|\n|["'`<>|])/gi, '<app-path>');
+        str = str.replace(/\/Applications\/[^\s]+/gi, '<app-path>');
+        str = str.replace(/\/Library\/[^\s"'`<>|]+/gi, '<library-path>');
+        str = str.replace(/\/private\/[^\s"'`<>|]+/gi, '<private-path>');
 
         // macOS temp and volume paths
-        str = str.replace(/\/var\/folders\/[^\s]+/g, '<temp-path>');
-        str = str.replace(/\/Volumes\/[^/\s]+/g, '<volume>');
+        str = str.replace(/\/var\/folders\/[^\s"'`<>|]+/gi, '<temp-path>');
+        str = str.replace(/\/Volumes\/[^/\r\n"'`<>|]+(?=\/)/gi, '<volume>');
+        str = str.replace(/\/Volumes\/[^/\s"'`<>|]+/gi, '<volume>');
 
         // Any remaining absolute path on Unix
-        str = str.replace(/\/[a-zA-Z0-9_\-./]+\/(Downloads|Documents|Desktop|Pictures|Movies)/g, '~/<folder>');
+        str = str.replace(/\/[a-zA-Z0-9_\-./ ]+\/(Downloads|Documents|Desktop|Pictures|Movies)/gi, '~/<folder>');
 
-        // Windows absolute paths
-        str = str.replace(/[A-Z]:\\Users\\[^\\\s]+/gi, '~');
-        str = str.replace(/[A-Z]:\\[^\s]+/g, '<drive-path>');
+        // Windows absolute paths (handle spaces in usernames when followed by '\')
+        str = str.replace(/[A-Z]:\\Users\\[^\\\r\n"'`<>|]+(?=\\)/gi, '~');
+        str = str.replace(/[A-Z]:\\Users\\[^\\\s"'`<>|]+/gi, '~');
+        str = str.replace(/[A-Z]:\\[^\s"'`<>|]+/gi, '<drive-path>');
 
         // Media filenames (privacy - don't expose user's media file names)
-        str = str.replace(/[^\s/\\]+\.(mp4|mov|avi|mkv|jpg|jpeg|png|heic|gif|webp|zip)/gi, '<media-file>');
+        str = str.replace(/[^\s/\\"'`<>|]+\.(mp4|mov|avi|mkv|jpg|jpeg|png|heic|gif|webp|zip)/gi, '<media-file>');
 
         return str;
     }
@@ -137,45 +184,100 @@ class Logger {
     }
 
     /**
-     * Redact object recursively (for data field)
+     * Redact object recursively (for data field) — circular-safe and BigInt-safe
      */
-    redactObject(obj) {
+    redactObject(obj, seen = new WeakSet()) {
         if (obj === null || obj === undefined) return obj;
         if (typeof obj === 'string') {
             return this.truncateField(this.redactPath(obj));
         }
+        if (typeof obj === 'bigint') {
+            return obj.toString();
+        }
         if (typeof obj !== 'object') return obj;
 
-        if (Array.isArray(obj)) {
-            const truncated = obj.slice(0, 200); // Max 200 array items
-            return truncated.map(item => this.redactObject(item));
+        if (obj instanceof Date) {
+            return Number.isNaN(obj.getTime()) ? 'Invalid Date' : obj.toISOString();
         }
 
-        const redacted = {};
-        for (const [key, value] of Object.entries(obj)) {
-            // Don't log these sensitive keys
-            if (key === 'key' || SECRET_KEY_PATTERN.test(key) || SECRET_KEY_PATTERN.test(insertCamelCaseBoundaries(key))) {
-                redacted[key] = '<redacted>';
-            } else {
-                redacted[key] = this.redactObject(value);
-            }
+        if (seen.has(obj)) {
+            return '[Circular]';
         }
-        return redacted;
+        seen.add(obj);
+
+        try {
+            if (obj instanceof Error) {
+                const errObj = {
+                    name: this.truncateField(this.redactPath(String(obj.name || 'Error'))),
+                    message: this.truncateField(this.redactPath(String(obj.message || '')))
+                };
+                if (obj.stack) {
+                    errObj.stack = this.truncateField(this.redactPath(String(obj.stack)));
+                }
+                return errObj;
+            }
+
+            if (Array.isArray(obj)) {
+                const truncated = obj.slice(0, 200); // Max 200 array items
+                const mapped = truncated.map(item => this.redactObject(item, seen));
+                if (obj.length > 200) {
+                    mapped.push(`... [truncated ${obj.length - 200} items]`);
+                }
+                return mapped;
+            }
+
+            const redacted = {};
+            for (const [key, value] of Object.entries(obj)) {
+                // Don't log these sensitive keys
+                if (key === 'key' || SECRET_KEY_PATTERN.test(key) || SECRET_KEY_PATTERN.test(insertCamelCaseBoundaries(key))) {
+                    redacted[key] = '<redacted>';
+                } else {
+                    redacted[key] = this.redactObject(value, seen);
+                }
+            }
+            return redacted;
+        } finally {
+            seen.delete(obj);
+        }
     }
 
     /**
      * Write log entry (async, non-blocking)
      */
     write(level, message, data = {}) {
-        const entry = {
-            timestamp: new Date().toISOString(),
-            level,
-            source: this.source,
-            message: this.redactPath(message),
-            data: this.redactObject(data)
-        };
+        if (this.closed) {
+            return;
+        }
 
-        const logLine = JSON.stringify(entry) + '\n';
+        let logLine;
+        try {
+            const rawMessage = typeof message === 'string'
+                ? message
+                : (message === null || message === undefined ? '' : String(message));
+            const entry = {
+                timestamp: new Date().toISOString(),
+                level,
+                source: this.source,
+                message: this.truncateField(this.redactPath(rawMessage)),
+                data: this.redactObject(data)
+            };
+
+            logLine = JSON.stringify(entry, (_, value) => (
+                typeof value === 'bigint' ? value.toString() : value
+            )) + '\n';
+        } catch (err) {
+            try {
+                logLine = JSON.stringify({
+                    timestamp: new Date().toISOString(),
+                    level: 'error',
+                    source: this.source,
+                    message: 'Failed to serialize log entry',
+                    data: { error: this.redactPath(String(err && err.message ? err.message : err)) }
+                }) + '\n';
+            } catch {
+                return;
+            }
+        }
 
         // Add to queue
         if (this.queue.length < MAX_QUEUE_SIZE) {
@@ -199,6 +301,11 @@ class Logger {
         this.currentWritePromise = (async () => {
             try {
                 while (this.queue.length > 0) {
+                    if (!this.writeStream || this.writeStream.destroyed || this.writeStream.writableEnded) {
+                        this.queue.length = 0;
+                        break;
+                    }
+
                     const logLine = this.queue.shift();
                     const lineSize = Buffer.byteLength(logLine, 'utf8');
 
@@ -207,10 +314,16 @@ class Logger {
                         await this.rolloverLogFile();
                     }
 
-                    // Write asynchronously
+                    // Write asynchronously; count bytes only on successful write
                     await new Promise((resolve) => {
-                        this.writeStream.write(logLine, 'utf8', () => {
-                            this.currentFileSize += lineSize;
+                        if (!this.writeStream || this.writeStream.destroyed || this.writeStream.writableEnded) {
+                            resolve();
+                            return;
+                        }
+                        this.writeStream.write(logLine, 'utf8', (err) => {
+                            if (!err) {
+                                this.currentFileSize += lineSize;
+                            }
                             resolve();
                         });
                     });
@@ -229,37 +342,52 @@ class Logger {
      */
     async rolloverLogFile() {
         return new Promise((resolve) => {
-            // Close current stream
-            this.writeStream.end(() => {
-                // Increment part number
+            const openNextStream = () => {
+                // Increment part number and check existing file size on disk
                 this.currentPartNumber++;
-                this.currentFileSize = 0;
+                this.selectAvailableLogPart();
 
                 // Create new stream
-                this.currentLogPath = this.getCurrentLogPath();
                 this.writeStream = fs.createWriteStream(this.currentLogPath, { flags: 'a' });
                 this.writeStream.on('error', (error) => {
                     console.error('Log write stream error:', error);
                 });
 
+                this.rotateOldLogs();
                 resolve();
-            });
+            };
+
+            if (this.writeStream && !this.writeStream.destroyed && !this.writeStream.writableEnded) {
+                this.writeStream.end(openNextStream);
+            } else {
+                openNextStream();
+            }
         });
     }
 
     /**
-     * Flush remaining queue (call on app shutdown)
+     * Drain pending queue entries to disk without closing the stream
      */
-    async flush() {
+    async drain() {
         await this.processQueue();
-        // Drain once more in case entries were enqueued during the first drain
         if (this.queue.length > 0) {
             await this.processQueue();
         }
+    }
+
+    /**
+     * Flush remaining queue and close the stream (call on app shutdown)
+     */
+    async flush() {
+        this.closed = true;
+        await this.drain();
         return new Promise((resolve) => {
-            if (this.writeStream) {
-                this.writeStream.end(resolve);
+            if (this.writeStream && !this.writeStream.destroyed && !this.writeStream.writableEnded) {
+                const stream = this.writeStream;
+                this.writeStream = null;
+                stream.end(resolve);
             } else {
+                this.writeStream = null;
                 resolve();
             }
         });

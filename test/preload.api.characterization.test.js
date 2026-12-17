@@ -55,3 +55,9 @@ test('preload API omits retired ZIP search and global listener cleanup methods',
     assert.equal(Object.prototype.hasOwnProperty.call(exposedApi, 'removeProgressListener'), false);
     assert.equal(Object.prototype.hasOwnProperty.call(exposedApi, 'removeLogListener'), false);
 });
+
+test('preload API exposes process.platform as window.api.platform', () => {
+    const { exposedApi } = loadPreloadApi();
+
+    assert.equal(exposedApi.platform, process.platform);
+});

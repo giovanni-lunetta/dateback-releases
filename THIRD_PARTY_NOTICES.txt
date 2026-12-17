@@ -7,25 +7,43 @@ This application incorporates third-party software. The following notices apply:
 ================================================================================
 FFmpeg
 ================================================================================
-License: GNU General Public License v2.0 or later (GPL-2.0+)
+Licenses (per bundled binary):
+  - macOS arm64 (8.1.1): GNU General Public License v3.0 or later (GPL-3.0-or-later,
+    built with --enable-gpl --enable-version3)
+  - macOS x64   (8.1):   GNU General Public License v2.0 or later (GPL-2.0-or-later,
+    built with --enable-gpl)
+  - Windows x64 (8.1.1): GNU General Public License v3.0 or later (GPL-3.0-or-later,
+    built with --enable-gpl --enable-version3)
 Versions: 8.1.1 (macOS arm64) / 8.1 (macOS x64) / 8.1.1 (Windows x64)
 Copyright: (c) 2000-2026 the FFmpeg developers
 Source: https://www.martin-riedl.de (macOS static builds) / https://www.gyan.dev/ffmpeg/builds/ (Windows static builds)
 Homepage: https://ffmpeg.org
 
-Both bundled FFmpeg binaries are configured with GPL-licensed codecs:
-  - libx264 (H.264/AVC encoder) - GPL v2.0+
-  - libx265 (HEVC/H.265 encoder) - GPL v2.0+
+All three bundled FFmpeg binaries are configured with GPL-licensed codecs and
+statically linked third-party libraries, including:
+  - libx264 (H.264/AVC encoder) - GPL-2.0-or-later
+  - libx265 (HEVC/H.265 encoder) - GPL-2.0-or-later
+  - Additional statically linked libraries per platform build configuration
+    (e.g., libxml2, freetype, fontconfig, harfbuzz, snappy, srt, vmaf, libass,
+    zimg, aom, dav1d, openh264, openjpeg, rav1e, svtav1, vpx, vvenc, webp,
+    mp3lame, opus, vorbis, theora, and on Windows gnutls, xvid, vidstab,
+    rubberband, opencore-amr, etc.).
 
 Source Code:
   arm64   (8.1.1):                   https://github.com/FFmpeg/FFmpeg (tag: n8.1.1)
   x64/mac (8.1):                     https://github.com/FFmpeg/FFmpeg (tag: n8.1)
   x64/win (8.1.1):                   https://github.com/FFmpeg/FFmpeg (tag: n8.1.1)
-License Text: See licenses/GPL-2.0.txt in this application bundle
+License Texts:
+  - See licenses/GPL-3.0.txt in this application bundle (macOS arm64, Windows x64)
+  - See licenses/GPL-2.0.txt in this application bundle (macOS x64)
 
-COMPLETE SOURCE PACKAGE:
+SOURCE PACKAGE:
 Download: https://dateback.app/licenses/ffmpeg-source.zip
-Includes: FFmpeg source and build information for the bundled versions
+SHA256: 5d34778f9198a2ea1e128f204ac1deb824520cd995784fdb57955d74e4fb4343
+Note: The current hosted archive contains FFmpeg source and build information.
+Complete Corresponding Source for all statically linked third-party libraries
+in the pre-built FFmpeg binaries is provided on request under the GPL Written
+Offer below (and tracked for consolidation in the release process).
 
 GPL WRITTEN OFFER:
 For at least three years from distribution, DateBack will provide the complete
@@ -61,7 +79,7 @@ Notable transitive dependency:
 - argparse@2.0.1 - Python-2.0 (PSF) — permissive, no source-disclosure obligation
 
 Development-only dependency:
-- dotenv@16.6.1 - BSD-2-Clause (local development only; not shipped as a production dependency)
+- dotenv@17.4.2 - BSD-2-Clause (local development only; not shipped as a production dependency)
 
 ================================================================================
 Python Runtime & Packages (bundled in memory-organizer)
@@ -71,22 +89,38 @@ Python - Python Software Foundation License
   https://www.python.org/
   License Text: See licenses/PYTHON-PSF-LICENSE.txt in this application bundle
 
-Pillow (PIL Fork) - HPND License
+Pillow (PIL Fork) 12.3.0 - HPND License
   Copyright (c) 2010-2025 Jeffrey A. Clark (Alex) and contributors
   https://github.com/python-pillow/Pillow
   License Text: See licenses/PILLOW-HPND-LICENSE.txt in this application bundle
 
-Requests - Apache License 2.0
+Requests 2.33.0 - Apache License 2.0
   Copyright 2019 Kenneth Reitz
   https://github.com/psf/requests
+  License Text: See licenses/APACHE-2.0.txt in this application bundle
 
-piexif - MIT License
+piexif 1.1.3 - MIT License
   Copyright (c) hMatoba
   https://github.com/hMatoba/Piexif
+
+certifi 2025.1.31 - Mozilla Public License 2.0 (MPL-2.0)
+  https://github.com/certifi/python-certifi
+
+urllib3 2.3.0 - MIT License
+  Copyright (c) 2008-2025 Andrey Petrov and contributors
+  https://github.com/urllib3/urllib3
+
+charset-normalizer 3.4.1 - MIT License
+  Copyright (c) 2019 TAHRI Ahmed R.
+  https://github.com/jawah/charset_normalizer
+
+idna 3.10 - BSD-3-Clause License
+  Copyright (c) 2013-2024 Kim Davies
+  https://github.com/kjd/idna
 
 ================================================================================
 
 For questions or source code requests, contact:
 support@dateback.app
 
-Last Updated: August 23, 2026
+Last Updated: December 16, 2026

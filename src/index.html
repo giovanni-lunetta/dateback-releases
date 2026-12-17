@@ -5,7 +5,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <meta http-equiv="Content-Security-Policy"
-        content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'; worker-src 'none'">
+        content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; worker-src 'none'">
     <title>DateBack</title>
     <link rel="stylesheet" href="styles.css">
 </head>
@@ -66,7 +66,7 @@
                         <span class="drop-icon">🔍</span>
                         <span id="zip-discovery-text">Searching for Snapchat ZIP files…</span>
                     </div>
-                    <input type="text" id="zip-path" class="text-input hidden" readonly>
+                    <input type="text" id="zip-path" class="text-input hidden" aria-label="Selected Snapchat ZIP file path" readonly>
                 </div>
                 <div class="zip-selected-stack">
                     <div id="file-selected" class="file-selected hidden">
@@ -144,7 +144,7 @@
             <!-- Step 3: Working Folder -->
             <section id="working-folder-section" class="input-section phase-step working-folder-shell">
                 <div class="section-label-row">
-                    <label id="working-folder-label" class="section-label">3. Select Where You Want Your Memories Stored</label>
+                    <label id="working-folder-label" for="output-path" class="section-label">3. Select Where You Want Your Memories Stored</label>
                     <button type="button" class="section-help-icon"
                         aria-label="Choose the folder where DateBack will save your processed memories. If Store on Cloud is selected, this folder is used temporarily for staging, and the cloud destination you choose below is where your memories end up."
                         data-tooltip="Choose the folder where DateBack will save your processed memories. If Store on Cloud is selected, this folder is used temporarily for staging, and the cloud destination you choose below is where your memories end up.">?</button>
@@ -160,7 +160,7 @@
             <section id="cloud-destination-section" class="input-section phase-step hidden cloud-followup-section">
                 <div id="auto-upload-settings" class="hidden cloud-followup-shell">
                     <div class="section-label-row">
-                        <label id="cloud-destination-label" class="section-label">3. Select Your Synced Cloud Folder</label>
+                        <label id="cloud-destination-label" for="destination-path" class="section-label">3. Select Your Synced Cloud Folder</label>
                         <button type="button" class="section-help-icon"
                             aria-label="Select a folder inside your cloud provider (iCloud Drive, Google Drive, OneDrive, Dropbox, or Box). DateBack uses temporary local space during processing, then copies finished Batch folders into this synced destination."
                             data-tooltip="Select a folder inside your cloud provider (iCloud Drive, Google Drive, OneDrive, Dropbox, or Box). DateBack uses temporary local space during processing, then copies finished Batch folders into this synced destination.">?</button>
@@ -185,7 +185,7 @@
                             <div class="advanced-setting-block">
                                 <div class="advanced-setting-copy">
                                     <div class="advanced-setting-heading">
-                                        <p class="advanced-setting-label">Local Working Folder</p>
+                                        <label for="cloud-working-root-display" class="advanced-setting-label">Local Working Folder</label>
                                         <button
                                             type="button"
                                             class="section-help-icon advanced-setting-help"
@@ -253,7 +253,7 @@
                             <div class="advanced-setting-block advanced-setting-block-optional">
                                 <div class="advanced-setting-copy">
                                     <div class="advanced-setting-heading">
-                                        <p class="advanced-setting-label">Staging Folder</p>
+                                        <label for="staging-path" class="advanced-setting-label">Staging Folder</label>
                                         <button
                                             type="button"
                                             class="section-help-icon advanced-setting-help"
@@ -324,7 +324,7 @@
 
             <!-- Progress Section -->
             <section class="progress-section">
-                <div class="progress-bar">
+                <div class="progress-bar" role="progressbar" aria-label="Processing progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
                     <div id="progress-fill" class="progress-fill"></div>
                 </div>
                 <div class="progress-info">
@@ -338,7 +338,7 @@
 
             <!-- Log Section (Collapsible) -->
             <section class="log-section">
-                <button id="btn-toggle-log" class="btn-log-toggle">
+                <button id="btn-toggle-log" type="button" class="btn-log-toggle" aria-expanded="false" aria-controls="log-container">
                     <svg class="log-icon" width="16" height="16" viewBox="0 0 16 16" fill="none"
                         xmlns="http://www.w3.org/2000/svg">
                         <path d="M2 4h12M2 8h12M2 12h8" stroke="currentColor" stroke-width="1.5"
@@ -369,17 +369,17 @@
     </div>
 
     <!-- Instructions Modal -->
-    <div id="instructions-modal" class="modal">
+    <div id="instructions-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="instructions-modal-title">
         <div class="modal-content modal-welcome">
             <!-- Hero Welcome Section -->
             <div class="welcome-header">
-                <h1 class="welcome-title">Welcome to DateBack</h1>
+                <h1 id="instructions-modal-title" class="welcome-title">Welcome to DateBack</h1>
                 <img src="../assets/icon.png" alt="DateBack" class="welcome-icon">
                 <p class="welcome-subtitle">Archive Memories the Right Way</p>
             </div>
 
             <!-- Collapsible Instructions -->
-            <button id="btn-toggle-instructions" class="btn-instructions-toggle">
+            <button id="btn-toggle-instructions" type="button" class="btn-instructions-toggle" aria-expanded="false" aria-controls="instructions-content">
                 <span class="toggle-text">📖 How to Export Your Snapchat Data</span>
                 <svg class="chevron-icon" width="16" height="16" viewBox="0 0 16 16" fill="none"
                     xmlns="http://www.w3.org/2000/svg">
@@ -489,7 +489,7 @@
     </div>
 
     <!-- Multi-ZIP Confirmation Modal -->
-    <div id="multi-zip-modal" class="modal hidden">
+    <div id="multi-zip-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="multi-zip-modal-title">
         <div class="modal-content">
             <h2 id="multi-zip-modal-title">Snapchat ZIPs Found</h2>
             <p id="multi-zip-modal-text" class="modal-subtext"></p>
@@ -501,7 +501,7 @@
     </div>
 
     <!-- Success Modal -->
-    <div id="success-modal" class="modal hidden">
+    <div id="success-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="success-modal-title">
         <div class="modal-content">
             <h2 id="success-modal-title" class="success-title">🎉 Congratulations!</h2>
             <p id="success-modal-subtitle" class="success-subtitle">Your Snapchat Memories are safely stored.</p>
@@ -523,16 +523,15 @@
             <div class="modal-buttons">
                 <button id="btn-next-steps-guide" class="btn btn-primary">Next Steps</button>
                 <button id="btn-retry-corrupted" class="btn btn-warning hidden">🔄 Retry Corrupted Files</button>
-                <button id="btn-open-staging-folder" class="btn btn-secondary hidden">📂 Open Staging Folder</button>
                 <button id="btn-close-success" class="btn btn-secondary">Close</button>
             </div>
         </div>
     </div>
 
     <!-- Next Steps Guide Modal -->
-    <div id="next-steps-modal" class="modal hidden">
+    <div id="next-steps-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="next-steps-modal-title">
         <div class="modal-content modal-wide">
-            <h2>What's Next?</h2>
+            <h2 id="next-steps-modal-title">What's Next?</h2>
             <p id="next-steps-intro" class="modal-subtext modal-centered">Choose what you want to do next with this run.</p>
 
             <div id="guide-local-storage" class="guide-section local-storage">
@@ -554,12 +553,12 @@
                 <h3>☁️ Uploading to the Cloud?</h3>
                 <p>Your memories are already organized into <strong>Batch</strong> folders for easier upload.</p>
 
-                <div class="guide-tabs">
-                    <div class="tab active" data-tab="google">📷 Google Photos</div>
-                    <div class="tab" data-tab="icloud">🍎 iCloud Photos</div>
+                <div class="guide-tabs" role="tablist" aria-label="Cloud upload guides">
+                    <button type="button" id="tab-btn-google" class="tab active" role="tab" aria-selected="true" aria-controls="tab-google" tabindex="0" data-tab="google">📷 Google Photos</button>
+                    <button type="button" id="tab-btn-icloud" class="tab" role="tab" aria-selected="false" aria-controls="tab-icloud" tabindex="-1" data-tab="icloud">🍎 iCloud Photos</button>
                 </div>
 
-                <div class="tab-content" id="tab-google">
+                <div class="tab-content" id="tab-google" role="tabpanel" aria-labelledby="tab-btn-google">
                     <p class="tip">ℹ️ <strong>Note:</strong> DateBack does not connect to Google Photos or share any data with Google. These steps guide you through manually uploading your organized files using the Google Photos website in your own browser.</p>
                     <h4>Option 1:</h4>
                     <ol>
@@ -588,7 +587,7 @@
                         storage before uploading!</p>
                 </div>
 
-                <div class="tab-content hidden" id="tab-icloud">
+                <div class="tab-content hidden" id="tab-icloud" role="tabpanel" aria-labelledby="tab-btn-icloud">
                     <ol>
                         <li>Open the <strong>Photos</strong> app on your Mac</li>
                         <li>Go to <strong>File</strong> → <strong>Import</strong></li>
@@ -626,9 +625,9 @@
     </div>
 
     <!-- Stop Confirmation Modal -->
-    <div id="stop-confirm-modal" class="modal hidden">
+    <div id="stop-confirm-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="stop-confirm-title">
         <div class="modal-content modal-small">
-            <h2>Pause Processing?</h2>
+            <h2 id="stop-confirm-title">Pause Processing?</h2>
             <p class="modal-message">We'll save your progress so you can resume later from where you left off. Already-processed memories stay on disk.</p>
             <div class="modal-buttons">
                 <button id="btn-resume" class="btn btn-primary">Resume</button>
@@ -638,9 +637,9 @@
     </div>
 
     <!-- Battery Warning Modal -->
-    <div id="battery-warning-modal" class="modal hidden">
+    <div id="battery-warning-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="battery-warning-title">
         <div class="modal-content modal-small">
-            <h2>⚠️ High Power Usage</h2>
+            <h2 id="battery-warning-title">⚠️ High Power Usage</h2>
             <p class="modal-message">We strongly recommend connecting to a charger before processing gigabytes of data.
             </p>
             <div class="modal-buttons">
@@ -651,9 +650,9 @@
     </div>
 
     <!-- Offline Warning Modal -->
-    <div id="offline-warning-modal" class="modal hidden">
+    <div id="offline-warning-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="offline-warning-title">
         <div class="modal-content modal-small">
-            <h2>⚠️ No Internet Connection</h2>
+            <h2 id="offline-warning-title">⚠️ No Internet Connection</h2>
             <p class="modal-message">You selected a cloud folder, but you are offline. Your hard drive may fill up
                 because files cannot upload.</p>
             <p class="modal-message">We strongly recommend connecting to Wi-Fi first.</p>
@@ -665,24 +664,22 @@
     </div>
 
     <!-- Start Over Confirmation Modal -->
-    <div id="restart-confirm-modal" class="modal hidden">
+    <div id="restart-confirm-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="restart-confirm-title">
         <div class="modal-content modal-small">
-            <h2>Start Over?</h2>
-            <p class="modal-message warning">This will <strong>delete all processed files</strong> and start completely
-                fresh. Your original ZIP file will not be affected.</p>
-            <p class="modal-subtext">If you just want to continue where you left off, click Cancel and use "Resume
-                Processing" instead.</p>
+            <h2 id="restart-confirm-title">Start Over?</h2>
+            <p class="modal-message">This resets the screen so you can change settings or start a new run. Your already-processed files and original ZIP will <strong>not</strong> be deleted.</p>
+            <p class="modal-subtext">When you click "Start Processing" again, you can choose to resume from saved progress or start fresh.</p>
             <div class="modal-buttons">
-                <button id="btn-confirm-restart" class="btn btn-danger">🗑️ Delete & Start Over</button>
+                <button id="btn-confirm-restart" class="btn btn-primary">Reset Screen</button>
                 <button id="btn-cancel-restart" class="btn btn-secondary">Cancel</button>
             </div>
         </div>
     </div>
 
     <!-- Resume Mode Modal -->
-    <div id="resume-mode-modal" class="modal hidden">
+    <div id="resume-mode-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="resume-mode-title">
         <div class="modal-content modal-medium">
-            <h2>Resume Processing</h2>
+            <h2 id="resume-mode-title">Resume Processing</h2>
 
             <!-- Always visible stats -->
             <div class="resume-stats">
@@ -748,9 +745,9 @@
     </div>
 
     <!-- Batch Pause Modal -->
-    <div id="batch-pause-modal" class="modal hidden">
+    <div id="batch-pause-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="batch-pause-title">
         <div class="modal-content modal-small">
-            <h2>Batch Complete</h2>
+            <h2 id="batch-pause-title">Batch Complete</h2>
             <p id="batch-pause-message" class="modal-message">Batch 1 of X is ready. Continue to the next batch or pause for now.</p>
             <p class="modal-subtext">If you need to free up space, move or delete the finished batch folder before continuing.</p>
             <div class="modal-buttons">
@@ -761,7 +758,7 @@
     </div>
 
     <!-- Storage Warning Modal -->
-    <div id="storage-warning-modal" class="modal hidden">
+    <div id="storage-warning-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="storage-warning-title">
         <div class="modal-content modal-medium">
             <h2 id="storage-warning-title">⚠️ Storage Warning</h2>
             <p id="storage-warning-text" class="modal-message"></p>
@@ -774,7 +771,7 @@
     </div>
 
     <!-- Generic Message Modal -->
-    <div id="message-modal" class="modal hidden">
+    <div id="message-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="message-modal-title">
         <div class="modal-content modal-small">
             <h2 id="message-modal-title">Notice</h2>
             <p id="message-modal-text" class="modal-message"></p>
@@ -786,7 +783,7 @@
     </div>
 
     <!-- Expired Links Modal -->
-    <div id="expired-link-modal" class="modal hidden">
+    <div id="expired-link-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="expired-link-title">
         <div class="modal-content modal-medium">
             <h2 id="expired-link-title">⚠️ Download Links Expired</h2>
             <p class="modal-message">Your Snapchat download links are no longer valid (they expire after 7 days).</p>
@@ -812,14 +809,14 @@
     </div>
 
     <!-- Contact Support Modal -->
-    <div id="contact-modal" class="modal hidden">
+    <div id="contact-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="contact-modal-title">
         <div class="modal-content modal-small modal-support-shell">
             <button id="contact-modal-close-btn" class="modal-close-btn" type="button" aria-label="Close support modal">
                 <svg width="20" height="20" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
                     <path d="M18 6L6 18M6 6l12 12" stroke="currentColor" stroke-width="2" stroke-linecap="round" />
                 </svg>
             </button>
-            <h2>Contact Support</h2>
+            <h2 id="contact-modal-title">Contact Support</h2>
             <p class="modal-message">Have a question or need help? Send us an email and we'll get back to you soon.</p>
 
             <button id="btn-email-support" class="btn btn-primary btn-large modal-primary-action" type="button">
@@ -847,7 +844,7 @@
     </div>
 
     <!-- Support Logs Export Success Modal -->
-    <div id="logs-export-modal" class="modal hidden">
+    <div id="logs-export-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="logs-export-title">
         <div class="modal-content modal-medium modal-logs-shell">
             <button id="logs-export-modal-close-btn" class="modal-close-btn" type="button" aria-label="Close logs export modal">
                 <svg width="20" height="20" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
@@ -864,7 +861,7 @@
                 </div>
             </div>
 
-            <h2>Support Logs Ready</h2>
+            <h2 id="logs-export-title">Support Logs Ready</h2>
             <p class="modal-subtext modal-centered">
                 Your diagnostic logs have been packaged and saved.
             </p>

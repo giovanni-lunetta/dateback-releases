@@ -45,7 +45,6 @@ const btnOpenSnapchat = document.getElementById('btn-open-snapchat');
 const btnCloseModal = document.getElementById('btn-close-modal');
 const btnCloseSuccess = document.getElementById('btn-close-success');
 const btnRetryCorrupted = document.getElementById('btn-retry-corrupted');
-const btnOpenStagingFolder = document.getElementById('btn-open-staging-folder');
 const statsContainer = document.getElementById('stats-container');
 const dontShowAgainCheckbox = document.getElementById('dont-show-again');
 const btnShowInstructions = document.getElementById('btn-show-instructions');
@@ -59,7 +58,6 @@ const computerModeSettings = document.getElementById('computer-suboptions') || d
 const cloudDestinationSection = document.getElementById('cloud-destination-section');
 const autoUploadSettings = document.getElementById('auto-upload-settings');
 const cloudDestinationLabel = document.getElementById('cloud-destination-label');
-const cloudDestinationLead = document.getElementById('cloud-destination-lead');
 const destinationPathInput = document.getElementById('destination-path');
 const btnBrowseDestination = document.getElementById('btn-browse-destination');
 const syncFolderWarning = document.getElementById('sync-folder-warning');
@@ -128,6 +126,7 @@ const multiZipModalButtons = document.getElementById('multi-zip-modal-buttons');
 // State
 let isProcessing = false;
 let startProcessingInFlight = false;
+let startActionInFlight = false;
 let retryCorruptedInFlight = false;
 let currentOutputDir = '';
 let currentMemoryCount = 0;
@@ -137,8 +136,8 @@ let lastUploadUiUpdateAt = 0;
 let runtimeDiskFullState = null;
 let isStorageCriticallyLow = false;
 let autoCachePreviewRequestId = 0;
-let storageSummaryRequestId = 0;
 let storageCheckRequestId = 0;
+let zipValidationRequestId = 0;
 let lastStorageEstimate = null;
 let lastStorageEstimateLogAt = 0;
 let lastStorageEstimateLogKind = null;
@@ -147,6 +146,7 @@ let zipDiscoveryPromise = null;   // Resolves to discover-zip-set result
 let zipDiscoveryResult = null;    // Cached result once resolved
 let isZipDiscovering = false;
 let zipDiscoveryHandled = false;  // Guard against re-processing on modal re-open
+let activeStorageWarningCancel = null;
 
 // Cap the visible log at LOG_NODE_CAP messages to prevent unbounded DOM growth on long runs.
 const LOG_NODE_CAP = 1000;
@@ -179,7 +179,40 @@ function friendlyErrorHint(rawError) {
     if (msg.includes('EPIPE') || msg.includes('broken pipe')) {
         return 'The processing pipeline was interrupted. Try resuming or starting fresh.';
     }
-    return 'Open the log for details. If this keeps happening, contact support.';
+    if (/exit(?:ed)? with code|spawn|python|traceback/i.test(msg)) {
+        return `${msg} Open the log for details.`;
+    }
+    return msg;
+}
+
+function getPathBasename(filePath) {
+    if (typeof filePath !== 'string') return '';
+    const trimmed = filePath.replace(/[\\/]+$/, '');
+    const parts = trimmed.split(/[\\/]/);
+    return parts[parts.length - 1] || trimmed;
+}
+
+function getPathDirname(filePath) {
+    if (typeof filePath !== 'string') return '';
+    const trimmed = filePath.replace(/[\\/]+$/, '');
+    const idx = Math.max(trimmed.lastIndexOf('/'), trimmed.lastIndexOf('\\'));
+    return idx > 0 ? trimmed.slice(0, idx) : trimmed;
+}
+
+function setProgressPercent(percent) {
+    const safePercent = Number.isFinite(percent) ? Math.max(0, Math.min(100, percent)) : 0;
+    if (typeof progressFill !== 'undefined' && progressFill && progressFill.style) {
+        progressFill.style.width = `${safePercent}%`;
+    }
+    if (typeof progressBar !== 'undefined' && progressBar && typeof progressBar.setAttribute === 'function') {
+        progressBar.setAttribute('aria-valuenow', String(Math.round(safePercent)));
+    }
+}
+
+function hideUpdateBanner() {
+    if (typeof updateBanner !== 'undefined' && updateBanner) {
+        updateBanner.classList.add('hidden');
+    }
 }
 
 function getEffectiveOutputDir() {
@@ -330,13 +363,6 @@ function updateModeAwareCopy() {
 function updateCloudModeEducation() {
     const mode = getStorageMode();
     const isCloudMode = mode === 'CLOUD';
-    const providerInfo = detectCloudProvider(destinationPathInput.value.trim());
-
-    if (cloudDestinationLead) {
-        cloudDestinationLead.textContent = providerInfo && providerInfo.displayName
-            ? `Choose the ${providerInfo.displayName} folder where finished memories should land.`
-            : 'Choose the synced cloud folder where finished memories should land.';
-    }
 
     if (storageRequiredTitle) {
         storageRequiredTitle.textContent = isCloudMode
@@ -477,12 +503,16 @@ function setLogToggleState({ attention = false } = {}) {
     if (!btnToggleLog) {
         return;
     }
+    const isExpanded = !logContainer.classList.contains('hidden');
     const textSpan = btnToggleLog.querySelector('span');
     if (textSpan) {
-        textSpan.textContent = logContainer.classList.contains('hidden') ? 'View Log' : 'Hide Log';
+        textSpan.textContent = isExpanded ? 'Hide Log' : 'View Log';
     }
-    btnToggleLog.classList.toggle('expanded', !logContainer.classList.contains('hidden'));
+    btnToggleLog.classList.toggle('expanded', isExpanded);
     btnToggleLog.classList.toggle('needs-attention', attention);
+    if (typeof btnToggleLog.setAttribute === 'function') {
+        btnToggleLog.setAttribute('aria-expanded', String(isExpanded));
+    }
 }
 
 function clearRecoveryUi() {
@@ -660,21 +690,26 @@ async function evaluateAutoUploadPreflight(outputDir, stagingDir, cacheGbOverrid
 
 // Helper: Format bytes
 function formatBytes(bytes) {
-    if (bytes === 0) return '0 B';
+    const num = Number(bytes);
+    if (!Number.isFinite(num) || num <= 0) return '0 B';
     const k = 1024;
-    const sizes = ['B', 'KB', 'MB', 'GB', 'TB'];
-    const i = Math.floor(Math.log(bytes) / Math.log(k));
-    return parseFloat((bytes / Math.pow(k, i)).toFixed(2)) + ' ' + sizes[i];
+    const sizes = ['B', 'KB', 'MB', 'GB', 'TB', 'PB'];
+    const i = Math.min(Math.floor(Math.log(num) / Math.log(k)), sizes.length - 1);
+    return parseFloat((num / Math.pow(k, i)).toFixed(2)) + ' ' + sizes[i];
 }
 
 // Helper: Show Storage Warning Modal
 function showStorageWarningModal(title, text, subtext, allowContinue, options = {}) {
+    if (typeof activeStorageWarningCancel === 'function') {
+        activeStorageWarningCancel();
+    }
+
     return new Promise((resolve) => {
         storageWarningTitle.textContent = title;
 
         // Security: Use safe DOM construction instead of innerHTML for line breaks
         storageWarningText.textContent = ''; // Clear existing content
-        const lines = text.split('\n');
+        const lines = String(text || '').split('\n');
         lines.forEach((line, index) => {
             if (index > 0) {
                 storageWarningText.appendChild(document.createElement('br'));
@@ -686,21 +721,31 @@ function showStorageWarningModal(title, text, subtext, allowContinue, options = 
 
         storageWarningModal.classList.remove('hidden');
 
+        let settled = false;
+        const cleanup = () => {
+            storageWarningModal.classList.add('hidden');
+            btnStorageContinue.removeEventListener('click', handleContinue);
+            btnStorageCancel.removeEventListener('click', handleCancel);
+            if (activeStorageWarningCancel === handleCancel) {
+                activeStorageWarningCancel = null;
+            }
+        };
+
         const handleContinue = () => {
+            if (settled) return;
+            settled = true;
             cleanup();
             resolve(true);
         };
 
         const handleCancel = () => {
+            if (settled) return;
+            settled = true;
             cleanup();
             resolve(false);
         };
 
-        const cleanup = () => {
-            storageWarningModal.classList.add('hidden');
-            btnStorageContinue.removeEventListener('click', handleContinue);
-            btnStorageCancel.removeEventListener('click', handleCancel);
-        };
+        activeStorageWarningCancel = handleCancel;
 
         if (allowContinue) {
             btnStorageContinue.style.display = 'inline-block';
@@ -791,12 +836,14 @@ async function checkStorage(count) {
         if (!pathToCheck) {
             const defaults = await window.api.getDefaults();
             if (requestId !== storageCheckRequestId) return;
-            pathToCheck = defaults.outputDir || '.';
+            pathToCheck = (defaults && defaults.outputDir) ? defaults.outputDir : '';
         }
-        const disk = await window.api.getDiskSpace(pathToCheck);
-        if (requestId !== storageCheckRequestId) return;
-        if (disk.success) {
-            availableBytes = Number(disk.free);
+        if (pathToCheck) {
+            const disk = await window.api.getDiskSpace(pathToCheck);
+            if (requestId !== storageCheckRequestId) return;
+            if (disk && disk.success) {
+                availableBytes = Number(disk.free);
+            }
         }
     }
 
@@ -866,8 +913,12 @@ async function checkStorage(count) {
                 availableStatBox.classList.add('storage-ok');
             }
 
-            // Re-enable output location change when storage is OK.
-            btnBrowseOutput.disabled = false;
+            // Re-enable output location change when storage is OK and not locked by processing/pause.
+            const controlsLocked = (typeof isProcessing !== 'undefined' && isProcessing) ||
+                (typeof stoppedByUser !== 'undefined' && stoppedByUser);
+            if (!controlsLocked) {
+                btnBrowseOutput.disabled = false;
+            }
         }
     } else {
         isStorageCriticallyLow = false;
@@ -970,6 +1021,9 @@ async function updateAutoCachePreview() {
 }
 
 async function updateStorageSummary() {
+    if (currentMemoryCount > 0 && isCloudModeSelected()) {
+        await checkStorage(currentMemoryCount);
+    }
 }
 
 function normalizeCloudPath(pathValue) {
@@ -1168,13 +1222,24 @@ async function showDiskSpaceBlockingModal(title, text, subtext) {
 }
 
 // Helper: Validate ZIP file
-async function validateZipFile(path) {
-    // Show loading state?
-    const result = await window.api.validateZip(path);
+async function validateZipFile(filePath) {
+    const requestId = ++zipValidationRequestId;
+    let result;
+    try {
+        result = await window.api.validateZip(filePath);
+    } catch (err) {
+        result = { found: false, count: 0, error: err && err.message ? err.message : 'Unable to validate ZIP file.' };
+    }
+
+    // Ignore stale responses if the user cleared or switched ZIPs while validating
+    if (requestId !== zipValidationRequestId || zipPathInput.value !== filePath) {
+        return;
+    }
+
     zipValidation.classList.remove('hidden', 'valid', 'invalid');
     validationStatus.classList.remove('valid', 'invalid');
 
-    if (result.found) {
+    if (result && result.found) {
         zipValidation.classList.add('valid');
         validationStatus.classList.add('valid');
         validationStatus.innerHTML = `
@@ -1187,28 +1252,39 @@ async function validateZipFile(path) {
         btnValidationHelp.classList.add('hidden');
 
         // Memory count and storage check
-        if (result.count) {
+        if (Number.isFinite(result.count) && result.count > 0) {
             currentMemoryCount = result.count; // Store count for later re-checks
             await checkStorage(result.count);
+        } else {
+            currentMemoryCount = 0;
+            storageCheckSection.classList.add('hidden');
+            storageWarning.classList.add('hidden');
+            isStorageCriticallyLow = false;
+            lastStorageEstimate = null;
         }
     } else {
         zipValidation.classList.add('invalid');
         validationStatus.classList.add('invalid');
-        validationStatus.textContent = '❌ This export is missing the required Snapchat JSON file';
+        validationStatus.textContent = (result && result.error)
+            ? `❌ ${result.error}`
+            : '❌ This export is missing the required Snapchat JSON file';
         btnValidationHelp.classList.remove('hidden');
+        currentMemoryCount = 0;
         storageCheckSection.classList.add('hidden');
+        storageWarning.classList.add('hidden');
         isStorageCriticallyLow = false;
+        lastStorageEstimate = null;
     }
 
     updateStartButtonState();
 }
 
 // Helper: Set file path and update UI
-async function setFilePath(path, displayLabel) {
-    if (!path) return;
+async function setFilePath(filePath, displayLabel) {
+    if (!filePath) return;
 
     // Validate and check if it's a zip file
-    if (!path.toLowerCase().endsWith('.zip')) {
+    if (!filePath.toLowerCase().endsWith('.zip')) {
         showMessage(
             'Choose a ZIP file',
             'Select your downloaded Snapchat export ZIP to continue.',
@@ -1217,8 +1293,8 @@ async function setFilePath(path, displayLabel) {
         return;
     }
 
-    zipPathInput.value = path;
-    fileName.textContent = displayLabel || path.split('/').pop();
+    zipPathInput.value = filePath;
+    fileName.textContent = displayLabel || getPathBasename(filePath);
     dropZone.classList.add('hidden');
     fileSelected.classList.remove('hidden');
 
@@ -1228,17 +1304,25 @@ async function setFilePath(path, displayLabel) {
     }
 
     // Validate zip file
-    await validateZipFile(path);
+    await validateZipFile(filePath);
 }
 
 // Helper: Clear file selection
 function clearFilePath() {
+    zipValidationRequestId += 1;
+    storageCheckRequestId += 1;
     zipPathInput.value = '';
     fileName.textContent = '';
     dropZone.classList.remove('hidden');
     fileSelected.classList.add('hidden');
     zipValidation.classList.add('hidden');
+    zipValidation.classList.remove('valid', 'invalid');
     validationStatus.textContent = '';
+    validationStatus.classList.remove('valid', 'invalid');
+    storageCheckSection.classList.add('hidden');
+    storageWarning.classList.add('hidden');
+    isStorageCriticallyLow = false;
+    lastStorageEstimate = null;
     currentMemoryCount = 0;
 
     // Re-enable Find My Zip button when file is cleared
@@ -1253,41 +1337,64 @@ function clearFilePath() {
     updateStartButtonState();
 }
 
+function resetZipDiscoveryUi() {
+    isZipDiscovering = false;
+    if (typeof zipDiscoveryStatus !== 'undefined' && zipDiscoveryStatus) {
+        zipDiscoveryStatus.classList.add('hidden');
+    }
+    if (typeof dropZone !== 'undefined' && dropZone) {
+        dropZone.classList.remove('searching');
+    }
+    if (typeof btnFindZip !== 'undefined' && btnFindZip) {
+        btnFindZip.disabled = !!(typeof zipPathInput !== 'undefined' && zipPathInput && zipPathInput.value);
+    }
+}
+
 function startZipDiscovery(expand = false, folderPath = null) {
     if (zipDiscoveryPromise) return zipDiscoveryPromise;
     isZipDiscovering = true;
     zipDiscoveryStatus.classList.remove('hidden');
     zipDiscoveryText.textContent = folderPath ? 'Scanning folder for Snapchat ZIP files…' : 'Searching for Snapchat ZIP files…';
     dropZone.classList.add('searching');
-    btnFindZip.disabled = true;
+    if (btnFindZip) {
+        btnFindZip.disabled = true;
+    }
 
     zipDiscoveryPromise = window.api.discoverZipSet(expand, folderPath).then(result => {
-        isZipDiscovering = false;
         zipDiscoveryResult = result;
         return result;
     }).catch(err => {
-        isZipDiscovering = false;
-        zipDiscoveryResult = { success: false, error: err.message };
+        zipDiscoveryResult = { success: false, error: err && err.message ? err.message : 'ZIP search failed.' };
         return zipDiscoveryResult;
+    }).finally(() => {
+        resetZipDiscoveryUi();
     });
     return zipDiscoveryPromise;
 }
 
 async function processZipDiscoveryResult(result, { fromButton = false } = {}) {
-    zipDiscoveryStatus.classList.add('hidden');
-    dropZone.classList.remove('searching');
-    btnFindZip.disabled = false;
+    if (typeof resetZipDiscoveryUi === 'function') {
+        resetZipDiscoveryUi();
+    } else {
+        isZipDiscovering = false;
+        zipDiscoveryStatus.classList.add('hidden');
+        dropZone.classList.remove('searching');
+        if (typeof btnFindZip !== 'undefined' && btnFindZip) {
+            btnFindZip.disabled = false;
+        }
+    }
 
     if (!result || !result.success) {
+        const errorText = result && result.error ? String(result.error) : '';
         const subtext = dropZone.querySelector('.drop-subtext');
         if (subtext) {
-            subtext.textContent = "We didn't find a Snapchat export in your Downloads folder — drag yours in or try Find My Zip Automatically.";
+            subtext.textContent = errorText || "We didn't find a Snapchat export in your Downloads folder — drag yours in or try Find My Zip Automatically.";
         }
         if (fromButton) {
             showMessage(
                 'No Snapchat ZIPs Found',
-                "DateBack couldn't find any Snapchat export ZIP files on your Mac.",
-                'Try dragging your mydata~*.zip file directly into the box above, or use Finder to locate it.'
+                errorText || "DateBack couldn't find any Snapchat export ZIP files.",
+                'Try dragging your mydata~*.zip file directly into the box above, or click the drop zone to browse.'
             );
         }
         return;
@@ -1353,10 +1460,21 @@ async function showMultiZipCountConfirmation(discoveryResult) {
                         zipDiscoveryStatus.classList.remove('hidden');
                         zipDiscoveryText.textContent = 'Expanding search across your home folder…';
                         dropZone.classList.add('searching');
+                        if (typeof btnFindZip !== 'undefined' && btnFindZip) {
+                            btnFindZip.disabled = true;
+                        }
                         zipDiscoveryPromise = window.api.discoverZipSet(true).then(r => {
-                            isZipDiscovering = false;
                             zipDiscoveryResult = r;
                             return r;
+                        }).catch(err => {
+                            zipDiscoveryResult = { success: false, error: err && err.message ? err.message : 'Search failed.' };
+                            return zipDiscoveryResult;
+                        }).finally(() => {
+                            if (typeof resetZipDiscoveryUi === 'function') {
+                                resetZipDiscoveryUi();
+                            } else {
+                                isZipDiscovering = false;
+                            }
                         });
                         const result = await zipDiscoveryPromise;
                         await processZipDiscoveryResult(result);
@@ -1379,7 +1497,7 @@ async function showMultiZipCountConfirmation(discoveryResult) {
 
 async function handleZipSetConfirmed(allPaths, primaryPath, seedFolder, needsOrganizing) {
     if (!needsOrganizing) {
-        const folderName = seedFolder ? seedFolder.split('/').pop() : null;
+        const folderName = seedFolder ? getPathBasename(seedFolder) : null;
         const label = allPaths.length > 1 && folderName ? `${allPaths.length} ZIP files · ${folderName}` : null;
         await setFilePath(primaryPath, label);
         updateOpenFolderButton(seedFolder, allPaths.length);
@@ -1463,6 +1581,7 @@ async function init() {
 
     const hasSeenInstructions = localStorage.getItem('hasSeenInstructions');
     if (hasSeenInstructions) {
+        instructionsModal.classList.add('hidden');
         startZipDiscovery().then(result => processZipDiscoveryResult(result));
     } else {
         instructionsModal.classList.remove('hidden');
@@ -1499,20 +1618,30 @@ dropZone.addEventListener('click', async () => {
             zipDiscoveryResult = null;
             const result = await startZipDiscovery(false, p);
             if (!result || !result.success) {
-                showMessage('No Snapchat ZIPs found', 'DateBack could not find any Snapchat export ZIP files in that folder.', 'Try selecting a specific mydata~*.zip file instead.');
+                resetZipDiscoveryUi();
+                showMessage(
+                    'No Snapchat ZIPs found',
+                    (result && result.error) || 'DateBack could not find any Snapchat export ZIP files in that folder.',
+                    'Try selecting a specific mydata~*.zip file instead.'
+                );
             } else {
                 await processZipDiscoveryResult(result);
             }
         }
     } else {
         // Multiple files selected — discover in the parent folder of the first
-        const parentFolder = paths[0].substring(0, paths[0].lastIndexOf('/'));
+        const parentFolder = getPathDirname(paths[0]);
         zipDiscoveryHandled = false;
         zipDiscoveryPromise = null;
         zipDiscoveryResult = null;
         const result = await startZipDiscovery(false, parentFolder);
         if (!result || !result.success) {
-            showMessage('No Snapchat ZIPs found', 'DateBack could not find any Snapchat export ZIP files in that folder.', 'Try selecting a specific mydata~*.zip file instead.');
+            resetZipDiscoveryUi();
+            showMessage(
+                'No Snapchat ZIPs found',
+                (result && result.error) || 'DateBack could not find any Snapchat export ZIP files in that folder.',
+                'Try selecting a specific mydata~*.zip file instead.'
+            );
         } else {
             await processZipDiscoveryResult(result);
         }
@@ -1574,13 +1703,18 @@ dropZone.addEventListener('drop', async (e) => {
         // Multiple files dropped — discover in the parent folder of the first file
         const firstPath = window.api.getPathForFile(files[0]);
         if (!firstPath) return;
-        const parentFolder = firstPath.substring(0, firstPath.lastIndexOf('/'));
+        const parentFolder = getPathDirname(firstPath);
         zipDiscoveryHandled = false;
         zipDiscoveryPromise = null;
         zipDiscoveryResult = null;
         const result = await startZipDiscovery(false, parentFolder);
         if (!result || !result.success) {
-            showMessage('No Snapchat ZIPs found', 'DateBack could not find any Snapchat export ZIP files in that folder.', 'Try dropping a specific mydata~*.zip file instead.');
+            resetZipDiscoveryUi();
+            showMessage(
+                'No Snapchat ZIPs found',
+                (result && result.error) || 'DateBack could not find any Snapchat export ZIP files in that folder.',
+                'Try dropping a specific mydata~*.zip file instead.'
+            );
         } else {
             await processZipDiscoveryResult(result);
         }
@@ -1594,16 +1728,38 @@ dropZone.addEventListener('drop', async (e) => {
         return;
     }
 
-    if (file.name.toLowerCase().endsWith('.zip')) {
+    if (file.name && file.name.toLowerCase().endsWith('.zip')) {
         await setFilePath(filePath);
     } else {
+        const droppedItem = e.dataTransfer.items && e.dataTransfer.items[0];
+        const entry = droppedItem && typeof droppedItem.webkitGetAsEntry === 'function'
+            ? droppedItem.webkitGetAsEntry()
+            : null;
+        const isDirectory = entry
+            ? !!entry.isDirectory
+            : (file.type === '' && !/\.[a-z0-9]{1,8}$/i.test(file.name || ''));
+
+        if (!isDirectory) {
+            showMessage(
+                'Choose a ZIP file',
+                'Drop your downloaded Snapchat export ZIP file (or a folder containing your ZIP files) here.',
+                'DateBack only works with Snapchat export ZIP files.'
+            );
+            return;
+        }
+
         // Dropped a folder — scan it for Snapchat ZIPs
         zipDiscoveryHandled = false;
         zipDiscoveryPromise = null;
         zipDiscoveryResult = null;
         const result = await startZipDiscovery(false, filePath);
         if (!result || !result.success) {
-            showMessage('No Snapchat ZIPs found', 'DateBack could not find any Snapchat export ZIP files in that folder.', 'Try dropping a specific mydata~*.zip file instead.');
+            resetZipDiscoveryUi();
+            showMessage(
+                'No Snapchat ZIPs found',
+                (result && result.error) || 'DateBack could not find any Snapchat export ZIP files in that folder.',
+                'Try dropping a specific mydata~*.zip file instead.'
+            );
         } else {
             await processZipDiscoveryResult(result);
         }
@@ -1962,7 +2118,11 @@ async function startProcessingRoutine(isResume = false, resumeMode = 'verify') {
         progressTextContent.textContent = resumeMode === 'trust' ? 'Resuming (Skip Files Already Processed)...' : 'Resuming...';
         progressEta.textContent = 'Picking up from your saved progress.';
     } else {
-        progressFill.style.width = '0%';
+        if (typeof setProgressPercent === 'function') {
+            setProgressPercent(0);
+        } else {
+            progressFill.style.width = '0%';
+        }
         if (typeof setProgressPhase === 'function') {
             setProgressPhase('Preparing', 'preparing');
         }
@@ -2044,7 +2204,11 @@ async function startProcessingRoutine(isResume = false, resumeMode = 'verify') {
                         </svg>
                         Download Links Expired
                     `;
-                    progressFill.style.width = '100%';
+                    if (typeof setProgressPercent === 'function') {
+                        setProgressPercent(100);
+                    } else {
+                        progressFill.style.width = '100%';
+                    }
                     progressFill.style.background = 'var(--accent-red)';
                     resumeRestartContainer.classList.add('hidden');
                     btnStart.classList.add('hidden');
@@ -2060,7 +2224,11 @@ async function startProcessingRoutine(isResume = false, resumeMode = 'verify') {
                         </svg>
                         Complete!
                     `;
-                    progressFill.style.width = '100%';
+                    if (typeof setProgressPercent === 'function') {
+                        setProgressPercent(100);
+                    } else {
+                        progressFill.style.width = '100%';
+                    }
                     progressFill.classList.add('complete'); // Solid green, no animation
                     // Show the Restart button (not Start) after successful completion
                     resumeRestartContainer.classList.add('hidden');
@@ -2150,6 +2318,9 @@ async function startProcessingRoutine(isResume = false, resumeMode = 'verify') {
 
         // If stopped by user, controls stay disabled until Restart is clicked.
         updateAutoUploadUiState();
+        if (typeof hideUpdateBanner === 'function') {
+            hideUpdateBanner();
+        }
 
         // Note: We don't blindly show btnStart here anymore, handled in catch/success
         // If stopped by user, btnStart stays hidden and resume buttons show (handled in stop handler)
@@ -2215,96 +2386,150 @@ function closeResumeModeModal() {
 
 // Start Processing (Initial)
 btnStart.addEventListener('click', async () => {
-    const outputDir = getEffectiveOutputDir();
-    const zipPath = zipPathInput.value;
-    if (outputDir) {
-        try {
-            console.log('[Resume Check] Checking for manifest in:', outputDir);
-            const result = await window.api.getResumeManifest({ outputDir, zipPath });
-            console.log('[Resume Check] Result:', result);
-            if (result && result.success && result.manifest) {
-                const processedCount = getProcessedCount(result.manifest);
-                console.log('[Resume Check] Processed count:', processedCount);
-                if (processedCount > 0) {
-                    console.log('[Resume Check] Showing resume modal');
-                    showResumeModeModal(result.manifest, result.zipMatch);
-                    return;
-                } else {
-                    console.log('[Resume Check] Processed count is 0, skipping modal');
-                }
-            } else {
-                console.log('[Resume Check] No manifest found or error');
-            }
-        } catch (e) {
-            console.warn('Failed to load resume manifest:', e);
-            showMessage('Could not check for previous progress', 'Starting a fresh run — your existing output folder was not affected.');
-        }
+    if (isProcessing || startProcessingInFlight || startActionInFlight) {
+        return;
     }
-    await startProcessingRoutine(false);
+    startActionInFlight = true;
+    try {
+        const outputDir = getEffectiveOutputDir();
+        const zipPath = zipPathInput.value;
+        if (outputDir) {
+            try {
+                console.log('[Resume Check] Checking for manifest in:', outputDir);
+                const result = await window.api.getResumeManifest({ outputDir, zipPath });
+                console.log('[Resume Check] Result:', result);
+                if (result && result.success && result.manifest) {
+                    const processedCount = getProcessedCount(result.manifest);
+                    console.log('[Resume Check] Processed count:', processedCount);
+                    if (processedCount > 0) {
+                        console.log('[Resume Check] Showing resume modal');
+                        showResumeModeModal(result.manifest, result.zipMatch);
+                        return;
+                    } else {
+                        console.log('[Resume Check] Processed count is 0, skipping modal');
+                    }
+                } else {
+                    console.log('[Resume Check] No manifest found or error');
+                }
+            } catch (e) {
+                console.warn('Failed to load resume manifest:', e);
+                showMessage('Could not check for previous progress', 'Starting a fresh run — your existing output folder was not affected.');
+            }
+        }
+        await startProcessingRoutine(false);
+    } finally {
+        startActionInFlight = false;
+    }
 });
 
 // Resume Processing
 btnResumeProc.addEventListener('click', async () => {
-    const outputDir = getEffectiveOutputDir();
-    const zipPath = zipPathInput.value;
-    console.log('[Resume Processing] Output dir:', outputDir);
-    console.log('[Resume Processing] ZIP path:', zipPath);
-    console.log('[Resume Processing] Just paused:', justPaused);
-
-    try {
-        const result = await window.api.getResumeManifest({ outputDir, zipPath });
-        console.log('[Resume Processing] Manifest result:', result);
-
-        if (result && result.success && result.manifest) {
-            const isCloudMode = result.manifest.icloud_mode === true;
-            console.log('[Resume Processing] Pause-after-batch mode:', isCloudMode);
-
-            // If just paused and NOT in pause-after-batch mode, skip modal and go to verify
-            if (justPaused && !isCloudMode) {
-                console.log('[Resume Processing] Non-cloud paused state - skipping modal, using verify');
-                justPaused = false; // Reset flag
-                await startProcessingRoutine(true, 'verify');
-                return;
-            }
-
-            // Otherwise show modal (pause-after-batch mode OR from start screen)
-            console.log('[Resume Processing] Showing resume modal');
-            showResumeModeModal(result.manifest, result.zipMatch);
-            return;
-        } else {
-            console.log('[Resume Processing] No manifest found, starting verify mode');
-        }
-    } catch (e) {
-        console.error('[Resume Processing] Error loading manifest:', e);
-        showMessage('Could not load previous progress', 'Starting in verify mode — DateBack will check what\'s already been processed.');
+    if (isProcessing || startProcessingInFlight || startActionInFlight) {
+        return;
     }
-    await startProcessingRoutine(true, 'verify');
+    startActionInFlight = true;
+    try {
+        const outputDir = getEffectiveOutputDir();
+        const zipPath = zipPathInput.value;
+        console.log('[Resume Processing] Output dir:', outputDir);
+        console.log('[Resume Processing] ZIP path:', zipPath);
+        console.log('[Resume Processing] Just paused:', justPaused);
+
+        try {
+            const result = await window.api.getResumeManifest({ outputDir, zipPath });
+            console.log('[Resume Processing] Manifest result:', result);
+
+            if (result && result.success && result.manifest) {
+                const isCloudMode = result.manifest.icloud_mode === true;
+                console.log('[Resume Processing] Pause-after-batch mode:', isCloudMode);
+
+                // If just paused and NOT in pause-after-batch mode, skip modal and go to verify
+                if (justPaused && !isCloudMode) {
+                    console.log('[Resume Processing] Non-cloud paused state - skipping modal, using verify');
+                    justPaused = false; // Reset flag
+                    await startProcessingRoutine(true, 'verify');
+                    return;
+                }
+
+                // Otherwise show modal (pause-after-batch mode OR from start screen)
+                console.log('[Resume Processing] Showing resume modal');
+                showResumeModeModal(result.manifest, result.zipMatch);
+                return;
+            } else {
+                console.log('[Resume Processing] No manifest found, starting verify mode');
+            }
+        } catch (e) {
+            console.error('[Resume Processing] Error loading manifest:', e);
+            showMessage('Could not load previous progress', 'Starting in verify mode — DateBack will check what\'s already been processed.');
+        }
+        await startProcessingRoutine(true, 'verify');
+    } finally {
+        startActionInFlight = false;
+    }
 });
 
 btnResumeTrust.addEventListener('click', async () => {
-    console.log('[Resume Modal] Trust button clicked');
-    closeResumeModeModal();
-    console.log('[Resume Modal] Starting processing in trust mode');
-    await startProcessingRoutine(true, 'trust');
+    if (isProcessing || startProcessingInFlight || startActionInFlight) {
+        return;
+    }
+    startActionInFlight = true;
+    try {
+        console.log('[Resume Modal] Trust button clicked');
+        closeResumeModeModal();
+        console.log('[Resume Modal] Starting processing in trust mode');
+        await startProcessingRoutine(true, 'trust');
+    } finally {
+        startActionInFlight = false;
+    }
 });
 
 btnResumeVerify.addEventListener('click', async () => {
-    console.log('[Resume Modal] Verify button clicked');
-    closeResumeModeModal();
-    console.log('[Resume Modal] Starting processing in verify mode');
-    await startProcessingRoutine(true, 'verify');
+    if (isProcessing || startProcessingInFlight || startActionInFlight) {
+        return;
+    }
+    startActionInFlight = true;
+    try {
+        console.log('[Resume Modal] Verify button clicked');
+        closeResumeModeModal();
+        console.log('[Resume Modal] Starting processing in verify mode');
+        await startProcessingRoutine(true, 'verify');
+    } finally {
+        startActionInFlight = false;
+    }
 });
 
 btnResumeStartFresh.addEventListener('click', async () => {
-    console.log('[Resume Modal] Start Fresh button clicked');
-    closeResumeModeModal();
-    const outputDir = getEffectiveOutputDir();
-    console.log('[Resume Modal] Clearing output folder:', outputDir);
-    if (outputDir) {
-        await window.api.clearOutputFolder({ outputDir });
+    if (isProcessing || startProcessingInFlight || startActionInFlight) {
+        return;
     }
-    console.log('[Resume Modal] Starting fresh processing');
-    await startProcessingRoutine(false);
+    startActionInFlight = true;
+    try {
+        console.log('[Resume Modal] Start Fresh button clicked');
+        closeResumeModeModal();
+        const outputDir = getEffectiveOutputDir();
+        console.log('[Resume Modal] Clearing output folder:', outputDir);
+        if (outputDir) {
+            const clearResult = await window.api.clearOutputFolder({ outputDir });
+            if (!clearResult || !clearResult.success) {
+                showMessage(
+                    'Could not clear output folder',
+                    (clearResult && clearResult.error) || 'DateBack could not clear the existing output folder.',
+                    'Please check folder permissions or choose a different output folder and try again.'
+                );
+                return;
+            }
+        }
+        console.log('[Resume Modal] Starting fresh processing');
+        await startProcessingRoutine(false);
+    } catch (err) {
+        showMessage(
+            'Could not clear output folder',
+            (err && err.message) || 'DateBack could not clear the existing output folder.',
+            'Please check folder permissions or choose a different output folder and try again.'
+        );
+    } finally {
+        startActionInFlight = false;
+    }
 });
 
 btnResumeCancel.addEventListener('click', () => {
@@ -2368,6 +2593,12 @@ btnConfirmRestart.addEventListener('click', async () => {
 
 // Helper function to reset UI for a new run
 function resetUIForNewRun() {
+    // Reset partial run tracking before updating visibility state so controls unlock cleanly
+    hadPartialRun = false;
+    lastProcessedCount = 0;
+    stoppedByUser = false; // Reset stop flag
+    expiredLinkAlertShown = false;
+
     // Reset the UI state
     if (btnRestartComplete) {
         btnRestartComplete.classList.add('hidden');
@@ -2380,6 +2611,9 @@ function resetUIForNewRun() {
 
     // Re-enable storage mode controls and output location change on restart
     btnBrowseOutput.disabled = false;
+    if (typeof btnBrowseCloudWorkingRoot !== 'undefined' && btnBrowseCloudWorkingRoot) {
+        btnBrowseCloudWorkingRoot.disabled = false;
+    }
     computerModeCheckbox.disabled = false;
     cloudModeCheckbox.disabled = false;
     if (pauseAfterBatchCheckbox) pauseAfterBatchCheckbox.disabled = false;
@@ -2392,9 +2626,10 @@ function resetUIForNewRun() {
     if (diskUsageManualRadio) diskUsageManualRadio.disabled = false;
     updateAutoUploadUiState();
     updateStartButtonState();
+    hideUpdateBanner();
 
     // Reset progress visuals
-    progressFill.style.width = '0%';
+    setProgressPercent(0);
     progressFill.style.background = '';
     progressFill.classList.remove('complete'); // Remove complete class
     progressTextContent.textContent = 'Ready';
@@ -2406,12 +2641,6 @@ function resetUIForNewRun() {
     }
     clearRecoveryUi();
     logOutput.textContent = '';
-
-    // Reset partial run tracking
-    hadPartialRun = false;
-    lastProcessedCount = 0;
-    stoppedByUser = false; // Reset stop flag
-    expiredLinkAlertShown = false;
 }
 
 // Cancel Restart
@@ -2505,8 +2734,14 @@ btnConfirmStop.addEventListener('click', async () => {
     btnContinueLater.disabled = true;
     btnRestartProc.disabled = true;
 
-    const result = await window.api.stopProcessing();
-    if (result.success) {
+    let result;
+    try {
+        result = await window.api.stopProcessing();
+    } catch (err) {
+        result = { success: false, error: err && err.message ? err.message : 'Failed to stop processing.' };
+    }
+
+    if (result && result.success) {
         // Python is cleaning up - buttons stay disabled
         setProgressPhase('Pausing', 'pausing');
         progressTextContent.textContent = 'Saving progress safely...';
@@ -2548,6 +2783,29 @@ btnConfirmStop.addEventListener('click', async () => {
                 });
             }
         });
+    } else {
+        // Stop failed or process was already not running — restore a usable UI
+        btnResumeProc.disabled = false;
+        btnContinueLater.disabled = false;
+        btnRestartProc.disabled = false;
+
+        if (!isProcessing) {
+            setProgressPhase('Paused', 'paused');
+            progressTextContent.textContent = 'Paused safely';
+            progressEta.textContent = 'Resume when you are ready, or save this run for later.';
+            btnOpenFolder.disabled = false;
+            const modeActive = getStorageMode() !== 'NONE';
+            btnRestartProc.classList.toggle('hidden', modeActive);
+        } else {
+            stoppedByUser = false;
+            justPaused = false;
+            btnStop.classList.remove('hidden');
+            resumeRestartContainer.classList.add('hidden');
+            enterNeedsAttentionState({
+                message: 'Could not pause processing.',
+                hint: (result && result.error) || 'Please try pausing again, or restart DateBack if it does not respond.'
+            });
+        }
     }
 });
 
@@ -2840,8 +3098,11 @@ btnCloseModal.addEventListener('click', async () => {
     if (dontShowAgainCheckbox.checked) {
         localStorage.setItem('hasSeenInstructions', 'true');
     }
-    const result = zipDiscoveryResult || await zipDiscoveryPromise;
-    await processZipDiscoveryResult(result);
+    // Only process initial discovery if not already handled and no ZIP is selected
+    if (!zipDiscoveryHandled && !zipPathInput.value && (zipDiscoveryResult || zipDiscoveryPromise)) {
+        const result = zipDiscoveryResult || await zipDiscoveryPromise;
+        await processZipDiscoveryResult(result);
+    }
 });
 
 // Show Instructions Button (in header)
@@ -2855,8 +3116,11 @@ const instructionsContent = document.getElementById('instructions-content');
 
 if (btnToggleInstructions && instructionsContent) {
     btnToggleInstructions.addEventListener('click', () => {
-        btnToggleInstructions.classList.toggle('expanded');
+        const expanded = btnToggleInstructions.classList.toggle('expanded');
         instructionsContent.classList.toggle('hidden');
+        if (typeof btnToggleInstructions.setAttribute === 'function') {
+            btnToggleInstructions.setAttribute('aria-expanded', String(expanded));
+        }
     });
 }
 
@@ -2968,6 +3232,7 @@ function buildVisibilityInput() {
     return {
         mode: getStorageMode(),
         isProcessing,
+        stoppedByUser: typeof stoppedByUser !== 'undefined' && !!stoppedByUser,
         pauseAfterBatchChecked: !!(pauseAfterBatchCheckbox && pauseAfterBatchCheckbox.checked),
         advancedOpen: !!(autoUploadAdvancedDetails && autoUploadAdvancedDetails.open),
         diskUsageMode: getDiskUsageMode()
@@ -3144,6 +3409,15 @@ function formatTimeRemaining(seconds) {
 
 // Progress callback from Python
 function handleProgressUpdate(data) {
+    if (!data || typeof data !== 'object') {
+        return;
+    }
+
+    const isStopped = typeof stoppedByUser !== 'undefined' && !!stoppedByUser;
+    if (isStopped && data.type !== 'complete' && data.type !== 'disk_full') {
+        return;
+    }
+
     if (data.type === 'progress') {
         const count = Number.isFinite(data.count) ? data.count : 0;
         const total = Number.isFinite(data.total) ? data.total : 0;
@@ -3155,7 +3429,11 @@ function handleProgressUpdate(data) {
                 setProgressStatusVisibility(true);
             }
             progressTextContent.textContent = `Checking files already on disk... (${total.toLocaleString()} to verify)`;
-            progressFill.style.width = '0%';
+            if (typeof setProgressPercent === 'function') {
+                setProgressPercent(0);
+            } else {
+                progressFill.style.width = '0%';
+            }
             progressEta.textContent = '';
             // Reset ETA tracking when entering verification
             etaTimestamps = [];
@@ -3164,8 +3442,12 @@ function handleProgressUpdate(data) {
             return;
         }
 
-        const percent = total > 0 ? (count / total) * 100 : 0;
-        progressFill.style.width = `${percent}%`;
+        const percent = total > 0 ? Math.min(100, Math.max(0, (count / total) * 100)) : 0;
+        if (typeof setProgressPercent === 'function') {
+            setProgressPercent(percent);
+        } else {
+            progressFill.style.width = `${percent}%`;
+        }
         setProgressPhase('Processing', 'processing');
         if (typeof setProgressStatusVisibility === 'function') {
             setProgressStatusVisibility(true);
@@ -3271,6 +3553,13 @@ function handleProgressUpdate(data) {
             hint: data.last_error || data.message || 'Open the log for details. If this keeps happening, contact support.'
         });
 
+    } else if (data.type === 'stalled') {
+        setProgressPhase('Slow Progress', 'paused');
+        if (typeof setProgressStatusVisibility === 'function') {
+            setProgressStatusVisibility(true);
+        }
+        progressEta.textContent = data.message || 'Processing is taking longer than expected. You can wait or pause and resume.';
+
     } else if (data.type === 'companion_found') {
         const count = data.companion_count || 0;
         appendToLog(`Found ${count} companion ZIP file${count !== 1 ? 's' : ''} — loading all memories…\n`);
@@ -3280,15 +3569,15 @@ function handleProgressUpdate(data) {
         enterRuntimeDiskFullState(data);
 
     } else if (data.type === 'complete') {
-        setProgressPhase('Complete', 'complete');
-        if (typeof setProgressStatusVisibility === 'function') {
-            setProgressStatusVisibility(true);
-        }
-        progressEta.textContent = '';
         etaTimestamps = [];
         lastProgressCount = 0;
         lastProgressTime = 0;
-        if (!stoppedByUser) {
+        if (!isStopped) {
+            setProgressPhase('Complete', 'complete');
+            if (typeof setProgressStatusVisibility === 'function') {
+                setProgressStatusVisibility(true);
+            }
+            progressEta.textContent = '';
             showSuccessModal(data.stats);
         }
     }
@@ -3454,7 +3743,7 @@ function showSuccessModal(stats) {
         btnNextStepsGuide.classList.remove('hidden');
     }
 
-    if (btnOpenStagingFolder) {
+    if (typeof btnOpenStagingFolder !== 'undefined' && btnOpenStagingFolder) {
         btnOpenStagingFolder.classList.add('hidden');
         delete btnOpenStagingFolder.dataset.stagingPath;
     }
@@ -3538,7 +3827,7 @@ function showPartialSummaryModal(processedCount, totalCount) {
 
     // Hide retry button
     btnRetryCorrupted.classList.add('hidden');
-    if (btnOpenStagingFolder) {
+    if (typeof btnOpenStagingFolder !== 'undefined' && btnOpenStagingFolder) {
         btnOpenStagingFolder.classList.add('hidden');
         delete btnOpenStagingFolder.dataset.stagingPath;
     }
@@ -3559,13 +3848,26 @@ btnViewSummary.addEventListener('click', () => {
 
 // Retry Corrupted Files button
 btnRetryCorrupted.addEventListener('click', async () => {
-    if (retryCorruptedInFlight) {
+    if (isProcessing || startProcessingInFlight || retryCorruptedInFlight) {
         return;
     }
     retryCorruptedInFlight = true;
+    isProcessing = true;
+    stoppedByUser = false;
     btnRetryCorrupted.disabled = true;
     successModal.classList.add('hidden');
     btnRetryCorrupted.classList.add('hidden');
+    if (btnRestartComplete) {
+        btnRestartComplete.classList.add('hidden');
+    }
+    btnStart.classList.add('hidden');
+    if (typeof updateStartButtonHelper === 'function') {
+        updateStartButtonHelper();
+    }
+
+    const runningUiState = computeProcessingUiStateHelper({ isProcessing: true, stoppedByUser: false });
+    applyProcessingUiState(runningUiState);
+    updateAutoUploadUiState();
 
     clearRecoveryUi();
     setProgressPhase('Retrying', 'retrying');
@@ -3574,10 +3876,13 @@ btnRetryCorrupted.addEventListener('click', async () => {
     }
     progressTextContent.textContent = 'Retrying failed files...';
     progressText.classList.add('processing');
-    progressFill.style.width = '50%'; // Indeterminate
+    progressFill.style.background = '';
+    progressFill.classList.remove('complete');
+    setProgressPercent(0);
     progressBar.classList.remove('ready');
     progressEta.textContent = 'DateBack is redownloading regular photo/video failures. Overlay memories may need a fresh full run.';
 
+    let retrySucceeded = false;
     try {
         const outputDir = getEffectiveOutputDir();
         const storageMode = getStorageMode();
@@ -3627,29 +3932,50 @@ btnRetryCorrupted.addEventListener('click', async () => {
             maxUploadRetries: 20
         });
 
-        if (result.success) {
-            setProgressPhase('Complete', 'complete');
-            progressTextContent.textContent = 'Retry complete.';
-            progressEta.textContent = 'DateBack finished reprocessing the files that failed last time.';
-            progressFill.style.width = '100%';
-            progressFill.classList.add('complete');
+        if (!stoppedByUser) {
+            if (result && result.success) {
+                retrySucceeded = true;
+                setProgressPhase('Complete', 'complete');
+                progressTextContent.textContent = 'Retry complete.';
+                progressEta.textContent = 'DateBack finished reprocessing the files that failed last time.';
+                setProgressPercent(100);
+                progressFill.classList.add('complete');
+                if (btnRestartComplete) {
+                    btnRestartComplete.classList.remove('hidden');
+                }
 
-            // Show updated stats if available
-            if (result.stats) {
-                showSuccessModal(result.stats);
+                // Show updated stats if available
+                if (result.stats) {
+                    showSuccessModal(result.stats);
+                }
+            } else {
+                enterNeedsAttentionState({
+                    message: 'Retry could not finish.',
+                    hint: friendlyErrorHint(result && result.error),
+                    hideStart: true,
+                    showResumeOptions: true
+                });
             }
-        } else {
-            enterNeedsAttentionState({
-                message: 'Retry could not finish.',
-                hint: friendlyErrorHint(result.error)
-            });
         }
     } catch (error) {
-        enterNeedsAttentionState({
-            message: 'Retry stopped unexpectedly.',
-            hint: friendlyErrorHint(error.message)
-        });
+        if (!stoppedByUser) {
+            enterNeedsAttentionState({
+                message: 'Retry stopped unexpectedly.',
+                hint: friendlyErrorHint(error && error.message),
+                hideStart: true,
+                showResumeOptions: true
+            });
+        }
     } finally {
+        isProcessing = false;
+        const stoppedUiState = computeProcessingUiStateHelper({ isProcessing: false, stoppedByUser });
+        applyProcessingUiState(stoppedUiState);
+        updateAutoUploadUiState();
+        updateStartButtonState();
+        hideUpdateBanner();
+        if (!stoppedByUser && !retrySucceeded && btnRestartComplete && resumeRestartContainer.classList.contains('hidden')) {
+            btnRestartComplete.classList.remove('hidden');
+        }
         progressText.classList.remove('processing');
         if (!progressSection || !progressSection.classList.contains('needs-attention')) {
             progressBar.classList.add('ready');
@@ -3672,21 +3998,44 @@ btnCloseNextSteps.addEventListener('click', () => {
     nextStepsModal.classList.add('hidden');
 });
 
-// Tab switching
-guideTabs.forEach(tab => {
-    tab.addEventListener('click', () => {
-        // Remove active from all tabs
-        guideTabs.forEach(t => t.classList.remove('active'));
-        tab.classList.add('active');
+// Tab switching (click + keyboard navigation + ARIA states)
+const guideTabsArray = Array.from(guideTabs);
+function activateGuideTab(tab, { focus = false } = {}) {
+    guideTabsArray.forEach((t) => {
+        const isActive = t === tab;
+        t.classList.toggle('active', isActive);
+        t.setAttribute('aria-selected', String(isActive));
+        t.setAttribute('tabindex', isActive ? '0' : '-1');
+    });
 
-        // Show/hide content
-        const tabName = tab.dataset.tab;
-        if (tabName === 'google') {
-            tabGoogle.classList.remove('hidden');
-            tabIcloud.classList.add('hidden');
-        } else if (tabName === 'icloud') {
-            tabIcloud.classList.remove('hidden');
-            tabGoogle.classList.add('hidden');
+    const tabName = tab.dataset.tab;
+    if (tabName === 'google') {
+        tabGoogle.classList.remove('hidden');
+        tabIcloud.classList.add('hidden');
+    } else if (tabName === 'icloud') {
+        tabIcloud.classList.remove('hidden');
+        tabGoogle.classList.add('hidden');
+    }
+
+    if (focus) {
+        tab.focus();
+    }
+}
+
+guideTabsArray.forEach((tab, index) => {
+    tab.addEventListener('click', () => {
+        activateGuideTab(tab);
+    });
+    tab.addEventListener('keydown', (e) => {
+        if (guideTabsArray.length === 0) return;
+        let nextIndex = null;
+        if (e.key === 'ArrowRight') nextIndex = (index + 1) % guideTabsArray.length;
+        else if (e.key === 'ArrowLeft') nextIndex = (index - 1 + guideTabsArray.length) % guideTabsArray.length;
+        else if (e.key === 'Home') nextIndex = 0;
+        else if (e.key === 'End') nextIndex = guideTabsArray.length - 1;
+        if (nextIndex !== null) {
+            e.preventDefault();
+            activateGuideTab(guideTabsArray[nextIndex], { focus: true });
         }
     });
 });
@@ -3807,12 +4156,23 @@ async function getSupportEmailVersion() {
     }
 }
 
+function getSupportEmailPlatform() {
+    const raw = (window.api && typeof window.api.platform === 'string' && window.api.platform)
+        ? window.api.platform
+        : 'unknown';
+    if (raw === 'darwin') return 'macOS';
+    if (raw === 'win32') return 'Windows';
+    if (raw === 'linux') return 'Linux';
+    return raw;
+}
+
 // Handle email support button - opens user's default email client
 if (btnEmailSupport) {
     btnEmailSupport.addEventListener('click', async () => {
         const appVersion = await getSupportEmailVersion();
+        const platform = getSupportEmailPlatform();
         const subject = encodeURIComponent('DateBack Support Request');
-        const body = encodeURIComponent(`Please describe your issue:\n\n\n\n---\nDateBack Version: ${appVersion}\nPlatform: macOS`);
+        const body = encodeURIComponent(`Please describe your issue:\n\n\n\n---\nDateBack Version: ${appVersion}\nPlatform: ${platform}`);
         window.api.openExternal(`mailto:support@dateback.app?subject=${subject}&body=${body}`);
         closeContactModal(); // Close modal after opening email
     });
@@ -3840,14 +4200,33 @@ contactModal.addEventListener('click', (e) => {
 const FOCUSABLE_SELECTOR = 'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
 const _focusTrapStack = [];
 
+function getVisibleFocusableElements(modal) {
+    return Array.from(modal.querySelectorAll(FOCUSABLE_SELECTOR)).filter((el) => {
+        if (el.hidden || el.closest('.hidden')) {
+            return false;
+        }
+        if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
+            const style = window.getComputedStyle(el);
+            if (style.display === 'none' || style.visibility === 'hidden') {
+                return false;
+            }
+        }
+        return true;
+    });
+}
+
 function trapFocus(modal) {
-    const focusable = Array.from(modal.querySelectorAll(FOCUSABLE_SELECTOR));
+    const focusable = getVisibleFocusableElements(modal);
     const returnFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     if (focusable.length) focusable[0].focus();
 
     function handler(e) {
         if (e.key !== 'Tab') return;
-        const els = Array.from(modal.querySelectorAll(FOCUSABLE_SELECTOR));
+        // Only the topmost active modal handles Tab trapping
+        if (_focusTrapStack.length === 0 || _focusTrapStack[_focusTrapStack.length - 1].modal !== modal) {
+            return;
+        }
+        const els = getVisibleFocusableElements(modal);
         if (!els.length) { e.preventDefault(); return; }
         if (e.shiftKey) {
             if (!modal.contains(document.activeElement) || document.activeElement === els[0]) {
@@ -3885,43 +4264,64 @@ document.querySelectorAll('.modal').forEach(modal => {
     }).observe(modal, { attributes: true, attributeFilter: ['class'] });
 });
 
-// Trap focus in any modal that starts visible (instructions-modal has no hidden class on load)
+// Trap focus in any modal that starts visible
 document.querySelectorAll('.modal:not(.hidden)').forEach(trapFocus);
 
-// Close modal with ESC key
-document.addEventListener('keydown', (e) => {
-    if (e.key !== 'Escape') return;
-    if (!contactModal.classList.contains('hidden')) {
+function closeModalOnEscape(modal) {
+    if (!modal || modal.classList.contains('hidden')) return;
+
+    if (modal === contactModal) {
         closeContactModal();
-    } else if (!logsExportModal.classList.contains('hidden')) {
+    } else if (modal === logsExportModal) {
         closeLogsExportModal();
-    } else if (!instructionsModal.classList.contains('hidden')) {
+    } else if (modal === instructionsModal) {
         btnCloseModal.click();
-    } else if (!successModal.classList.contains('hidden')) {
-        successModal.classList.add('hidden');
-    } else if (!nextStepsModal.classList.contains('hidden')) {
-        nextStepsModal.classList.add('hidden');
-    } else if (!stopConfirmModal.classList.contains('hidden')) {
+    } else if (modal === successModal) {
+        btnCloseSuccess.click();
+    } else if (modal === nextStepsModal) {
+        btnCloseNextSteps.click();
+    } else if (modal === stopConfirmModal) {
         btnResume.click();
-    } else if (!multiZipModal.classList.contains('hidden')) {
+    } else if (modal === multiZipModal) {
         const btns = multiZipModalButtons.querySelectorAll('button');
         if (btns.length > 0) btns[btns.length - 1].click();
-    } else if (!batteryWarningModal.classList.contains('hidden')) {
+    } else if (modal === batteryWarningModal) {
         btnCancelBattery.click();
-    } else if (!offlineWarningModal.classList.contains('hidden')) {
+    } else if (modal === offlineWarningModal) {
         btnCancelOffline.click();
-    } else if (!restartConfirmModal.classList.contains('hidden')) {
+    } else if (modal === restartConfirmModal) {
         btnCancelRestart.click();
-    } else if (!resumeModeModal.classList.contains('hidden')) {
+    } else if (modal === resumeModeModal) {
         btnResumeCancel.click();
-    } else if (!batchPauseModal.classList.contains('hidden')) {
-        btnPauseAfterBatch.click();
-    } else if (!storageWarningModal.classList.contains('hidden')) {
+    } else if (modal === batchPauseModal) {
+        // Do NOT kill the worker on Escape; user must explicitly choose Continue or Pause for Now.
+        return;
+    } else if (modal === storageWarningModal) {
         btnStorageCancel.click();
-    } else if (!messageModal.classList.contains('hidden')) {
+    } else if (modal === messageModal) {
         btnMessageOk.click();
-    } else if (!expiredLinkModal.classList.contains('hidden')) {
+    } else if (modal === expiredLinkModal) {
         btnExpiredLinkOk.click();
+    }
+}
+
+// Close topmost modal with ESC key
+document.addEventListener('keydown', (e) => {
+    if (e.key !== 'Escape') return;
+
+    // Prefer the topmost modal on the focus-trap stack
+    for (let i = _focusTrapStack.length - 1; i >= 0; i--) {
+        const topModal = _focusTrapStack[i].modal;
+        if (topModal && !topModal.classList.contains('hidden')) {
+            closeModalOnEscape(topModal);
+            return;
+        }
+    }
+
+    // Fallback: check visible modals in reverse DOM order
+    const visibleModals = Array.from(document.querySelectorAll('.modal:not(.hidden)'));
+    if (visibleModals.length > 0) {
+        closeModalOnEscape(visibleModals[visibleModals.length - 1]);
     }
 });
 
@@ -3950,8 +4350,9 @@ function closeLogsExportModal() {
 if (logsSupportEmail) {
     logsSupportEmail.addEventListener('click', async () => {
         const appVersion = await getSupportEmailVersion();
+        const platform = getSupportEmailPlatform();
         const subject = encodeURIComponent('DateBack Support Request - Logs Attached');
-        const body = encodeURIComponent(`Please describe your issue:\n\n\n\n---\nDateBack Version: ${appVersion}\nPlatform: macOS\n\nSupport logs are attached to this email.`);
+        const body = encodeURIComponent(`Please describe your issue:\n\n\n\n---\nDateBack Version: ${appVersion}\nPlatform: ${platform}\n\nSupport logs are attached to this email.`);
         window.api.openExternal(`mailto:support@dateback.app?subject=${subject}&body=${body}`);
     });
 }

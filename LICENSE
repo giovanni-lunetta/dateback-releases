@@ -25,21 +25,29 @@ This software uses the following third-party components:
 --------------------------------------------------------------------------------
 FFmpeg
 --------------------------------------------------------------------------------
-This software bundles FFmpeg, a multimedia framework licensed under the 
-GNU General Public License version 2.0 or later (GPL v2.0+).
+This software bundles three platform-specific FFmpeg binaries, a multimedia
+framework licensed under the GNU General Public License:
+- macOS Apple Silicon (mac-arm64): FFmpeg 8.1.1 — GNU General Public License
+  version 3.0 or later (GPL-3.0-or-later, built with --enable-gpl --enable-version3)
+- macOS Intel (mac-x64): FFmpeg 8.1 — GNU General Public License version 2.0
+  or later (GPL-2.0-or-later, built with --enable-gpl)
+- Windows x64 (win-x64): FFmpeg 8.1.1 — GNU General Public License version 3.0
+  or later (GPL-3.0-or-later, built with --enable-gpl --enable-version3)
 
 FFmpeg is a trademark of Fabrice Bellard, originator of the FFmpeg project.
 
-The bundled FFmpeg binary (version 8.0.1) is configured with GPL-licensed codecs:
-- libx264 (H.264 encoder) - GPL v2.0+
-- libx265 (HEVC encoder) - GPL v2.0+
+The bundled FFmpeg binaries are configured with GPL-licensed codecs and
+statically linked third-party libraries, including:
+- libx264 (H.264 encoder) - GPL-2.0-or-later
+- libx265 (HEVC encoder) - GPL-2.0-or-later
 
-FFmpeg Source Code: https://github.com/FFmpeg/FFmpeg (tag: n8.0.1)
+FFmpeg Source Code:
+- https://github.com/FFmpeg/FFmpeg (tags: n8.1.1, n8.1)
 FFmpeg Legal Information: https://ffmpeg.org/legal.html
 
-Complete source package including FFmpeg, x264, and x265:
+Source package hosted at:
 https://dateback.app/licenses/ffmpeg-source.zip
-SHA256: 286b5c13bb070eb0bd068beb6754f03e6d2ec8692b9dae063c4719456a3fc80a
+SHA256: 5d34778f9198a2ea1e128f204ac1deb824520cd995784fdb57955d74e4fb4343
 
 GPL WRITTEN OFFER:
 For at least three years from distribution, DateBack will provide the complete
@@ -47,14 +55,13 @@ corresponding source code for the bundled GPL components on request. Send
 source requests to support@dateback.app. The same source package is also
 available at the URL above.
 
-The GPL v2.0 license text is included in this distribution at:
-licenses/GPL-2.0.txt
-
-Or visit: https://www.gnu.org/licenses/old-licenses/gpl-2.0.html
+The GPL license texts are included in this distribution at:
+- licenses/GPL-3.0.txt (https://www.gnu.org/licenses/gpl-3.0.html)
+- licenses/GPL-2.0.txt (https://www.gnu.org/licenses/old-licenses/gpl-2.0.html)
 
 GPL NOTICE:
-FFmpeg is distributed WITHOUT ANY WARRANTY; without even the implied warranty 
-of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU General 
+FFmpeg is distributed WITHOUT ANY WARRANTY; without even the implied warranty
+of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU General
 Public License for more details.
 
 --------------------------------------------------------------------------------
@@ -66,17 +73,25 @@ MIT License - https://github.com/electron/electron/blob/main/LICENSE
 Python
 --------------------------------------------------------------------------------
 Python Software Foundation License - https://docs.python.org/3/license.html
+Included at: licenses/PYTHON-PSF-LICENSE.txt
 
 --------------------------------------------------------------------------------
 Pillow (PIL Fork)
 --------------------------------------------------------------------------------
 Historical Permission Notice and Disclaimer (HPND) License
 https://github.com/python-pillow/Pillow/blob/main/LICENSE
+Included at: licenses/PILLOW-HPND-LICENSE.txt
 
 --------------------------------------------------------------------------------
 Requests
 --------------------------------------------------------------------------------
 Apache License 2.0 - https://github.com/psf/requests/blob/main/LICENSE
+Included at: licenses/APACHE-2.0.txt
+
+--------------------------------------------------------------------------------
+piexif
+--------------------------------------------------------------------------------
+MIT License - https://github.com/hMatoba/Piexif/blob/master/LICENSE.txt
 
 --------------------------------------------------------------------------------
 adm-zip
@@ -87,3 +102,13 @@ MIT License - https://github.com/cthackers/adm-zip/blob/master/LICENSE
 check-disk-space
 --------------------------------------------------------------------------------
 MIT License - https://github.com/Alex-AK-A/check-disk-space/blob/master/LICENSE
+
+--------------------------------------------------------------------------------
+electron-updater
+--------------------------------------------------------------------------------
+MIT License - https://github.com/electron-userland/electron-builder/blob/master/LICENSE
+
+--------------------------------------------------------------------------------
+glob
+--------------------------------------------------------------------------------
+BlueOak-1.0.0 License - https://github.com/isaacs/node-glob/blob/main/LICENSE.md

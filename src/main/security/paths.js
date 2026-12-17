@@ -2,6 +2,53 @@ const path = require('path');
 const fs = require('fs');
 const { app } = require('electron');
 
+function realpathSyncNative(filePath) {
+    if (typeof fs.realpathSync.native === 'function') {
+        return fs.realpathSync.native(filePath);
+    }
+    return fs.realpathSync(filePath);
+}
+
+function normalizePathForCompare(filePath, platform = process.platform) {
+    if (typeof filePath !== 'string') {
+        return '';
+    }
+    let normalized = filePath.trim();
+    if (!normalized) {
+        return '';
+    }
+    if (platform === 'win32') {
+        normalized = normalized.replace(/\//g, '\\');
+        if (!/^[a-zA-Z]:\\?$/.test(normalized)) {
+            normalized = normalized.replace(/\\+$/, '');
+        } else if (/^[a-zA-Z]:$/.test(normalized)) {
+            normalized = `${normalized}\\`;
+        }
+        return normalized.toLowerCase();
+    }
+    if (normalized.length > 1) {
+        normalized = normalized.replace(/\/+$/, '') || '/';
+    }
+    if (platform === 'darwin') {
+        return normalized.toLowerCase();
+    }
+    return normalized;
+}
+
+function stripWindowsExtendedPrefix(rawPath) {
+    if (typeof rawPath !== 'string') {
+        return '';
+    }
+    const normalized = rawPath.trim().replace(/\//g, '\\');
+    if (/^\\\\\?\\UNC\\/i.test(normalized)) {
+        return '\\\\' + normalized.slice(8);
+    }
+    if (/^\\\\\?\\/.test(normalized)) {
+        return normalized.slice(4);
+    }
+    return normalized;
+}
+
 function sanitizePathInput(value, label = 'Path') {
     if (typeof value !== 'string') {
         throw new Error(`${label} must be a string`);
@@ -10,7 +57,7 @@ function sanitizePathInput(value, label = 'Path') {
     if (!trimmed) {
         throw new Error(`${label} is required`);
     }
-    if (trimmed.includes('\0') || trimmed.includes('\n')) {
+    if (trimmed.includes('\0') || trimmed.includes('\n') || trimmed.includes('\r')) {
         throw new Error(`${label} contains invalid characters`);
     }
     return trimmed;
@@ -21,7 +68,7 @@ function getCanonicalPath(filePath) {
     const resolved = path.resolve(filePath);
     try {
         if (fs.existsSync(resolved)) {
-            return fs.realpathSync(resolved);
+            return realpathSyncNative(resolved);
         }
     } catch (e) {
         // Path might not exist yet
@@ -34,7 +81,7 @@ function getCanonicalPath(filePath) {
             probe = path.dirname(probe);
         }
         if (probe && fs.existsSync(probe)) {
-            return path.join(fs.realpathSync(probe), ...missingParts);
+            return path.join(realpathSyncNative(probe), ...missingParts);
         }
     } catch (e) {
         // Fall back to the resolved string when no existing ancestor can be canonicalized.
@@ -46,20 +93,28 @@ function isWindowsDriveRootPath(dirPath) {
     if (typeof dirPath !== 'string') {
         return false;
     }
-    const normalized = dirPath.trim().replace(/\//g, '\\');
-    return /^[a-zA-Z]:\\?$/.test(normalized);
+    const stripped = stripWindowsExtendedPrefix(dirPath);
+    return /^[a-zA-Z]:\\*$/.test(stripped);
 }
 
 function isWindowsShareRootPath(dirPath) {
     if (typeof dirPath !== 'string') {
         return false;
     }
-    const normalized = dirPath.trim().replace(/\//g, '\\');
-    if (!normalized.startsWith('\\\\')) {
+    const stripped = stripWindowsExtendedPrefix(dirPath);
+    if (!stripped.startsWith('\\\\')) {
         return false;
     }
-    const parts = normalized.replace(/^\\+/, '').split('\\').filter(Boolean);
-    return parts.length === 2;
+    const parts = stripped.replace(/^\\+/, '').split('\\').filter(Boolean);
+    return parts.length === 1 || parts.length === 2;
+}
+
+function isWindowsSensitiveSystemDir(dirPath) {
+    if (typeof dirPath !== 'string') {
+        return false;
+    }
+    const stripped = stripWindowsExtendedPrefix(dirPath).replace(/\\+$/, '').toLowerCase();
+    return /^[a-z]:\\(windows|program files|program files \(x86\)|programdata|users)$/.test(stripped);
 }
 
 function getSensitiveRootError(dirPath) {
@@ -69,21 +124,58 @@ function getSensitiveRootError(dirPath) {
     if (isWindowsShareRootPath(dirPath)) {
         return 'Cannot use Windows network share root. Please create a subfolder inside the share.';
     }
-    if (typeof dirPath === 'string' && dirPath.startsWith('/Volumes/')) {
-        const driveName = path.basename(dirPath);
+    if (typeof dirPath === 'string' && /^\/volumes\//i.test(dirPath.trim())) {
+        const cleaned = dirPath.trim().replace(/\/+$/, '');
+        const driveName = path.basename(cleaned);
         return `Cannot use external drive root. Please create a subfolder (e.g., /Volumes/${driveName}/DateBack_Output)`;
     }
-    return 'Please select a subfolder, not the root Documents/Downloads folder.';
+    return 'Please select a subfolder, not a system or root Documents/Downloads folder.';
 }
 
-// Security: Deny commonly unsafe roots to prevent accidental home directory wipes
+const POSIX_SENSITIVE_ROOTS = [
+    '/',
+    '/Users',
+    '/Applications',
+    '/System',
+    '/Library',
+    '/Volumes',
+    '/private',
+    '/etc',
+    '/usr',
+    '/var',
+    '/bin',
+    '/sbin',
+    '/opt',
+    '/tmp',
+    '/private/etc',
+    '/private/tmp',
+    '/private/var'
+];
+
+// Security: Deny commonly unsafe roots to prevent accidental home/system directory wipes
 function isSensitiveRoot(dirPath) {
-    if (isWindowsDriveRootPath(dirPath) || isWindowsShareRootPath(dirPath)) {
+    if (typeof dirPath !== 'string' || !dirPath.trim()) {
+        return false;
+    }
+    if (
+        isWindowsDriveRootPath(dirPath) ||
+        isWindowsShareRootPath(dirPath) ||
+        isWindowsSensitiveSystemDir(dirPath)
+    ) {
         return true;
     }
 
+    const normalizedTarget = normalizePathForCompare(dirPath);
+
+    // Check POSIX system directories (exact match, trailing-slash and case robust)
+    for (const root of POSIX_SENSITIVE_ROOTS) {
+        if (normalizePathForCompare(root) === normalizedTarget) {
+            return true;
+        }
+    }
+
     const home = getCanonicalPath(app.getPath('home'));
-    const sensitive = [
+    const sensitiveHomeDirs = [
         home,
         path.join(home, 'Documents'),
         path.join(home, 'Downloads'),
@@ -92,21 +184,36 @@ function isSensitiveRoot(dirPath) {
         path.join(home, 'Library')
     ];
 
-    // Check system directories (exact match)
-    if (sensitive.some(s => s === dirPath)) {
+    if (sensitiveHomeDirs.some(s => normalizePathForCompare(s) === normalizedTarget)) {
         return true;
     }
 
-    // Check external drive roots (e.g., /Volumes/USB)
+    // Check external drive roots (e.g., /Volumes/USB or /Volumes/USB/)
     // Require subfolders to avoid permission/write issues
-    if (dirPath.startsWith('/Volumes/')) {
-        // Count slashes: /Volumes/USB = 2, /Volumes/USB/folder = 3+
-        const slashCount = (dirPath.match(/\//g) || []).length;
-        if (slashCount <= 2) {
+    const posixNormalized = dirPath.trim().replace(/\/+$/, '');
+    if (/^\/volumes\//i.test(posixNormalized)) {
+        const segments = posixNormalized.split('/').filter(Boolean);
+        if (segments.length <= 2) {
             return true; // Block external drive roots
         }
     }
 
+    return false;
+}
+
+function isNormalizedPathInSet(dirSet, canonicalPath) {
+    if (!dirSet || !canonicalPath) {
+        return false;
+    }
+    const normalized = normalizePathForCompare(canonicalPath);
+    if (dirSet.has(normalized) || dirSet.has(canonicalPath)) {
+        return true;
+    }
+    for (const entry of dirSet) {
+        if (normalizePathForCompare(entry) === normalized) {
+            return true;
+        }
+    }
     return false;
 }
 
@@ -178,12 +285,14 @@ function createValidateAndCanonicalizeOutputDir({ approvedOutputDirs, getCurrent
             return { success: false, response: { success: false, error: errorMsg } };
         }
 
-        const isUserApproved = approvedOutputDirs.has(canonicalOutputDir);
+        const normalizedCanonical = normalizePathForCompare(canonicalOutputDir);
+        const isUserApproved = isNormalizedPathInSet(approvedOutputDirs, canonicalOutputDir);
         const homeDir = app.getPath('home');
         const defaultPicDir = path.join(homeDir, 'Pictures', 'SnapchatMemories');
-        const canonicalDefault = getCanonicalPath(defaultPicDir);
-        const isDefault = canonicalOutputDir === canonicalDefault || canonicalOutputDir.startsWith(canonicalDefault + path.sep);
-        const isCurrentSession = allowCurrentSession && canonicalOutputDir === getCurrentValidatedOutputDir();
+        const normalizedDefault = normalizePathForCompare(getCanonicalPath(defaultPicDir));
+        const isDefault = normalizedCanonical === normalizedDefault || normalizedCanonical.startsWith(normalizedDefault + path.sep);
+        const currentSessionDir = getCurrentValidatedOutputDir();
+        const isCurrentSession = allowCurrentSession && !!currentSessionDir && normalizedCanonical === normalizePathForCompare(currentSessionDir);
 
         if (!isDefault && !isUserApproved && !isCurrentSession) {
             if (unapprovedLogPrefix) {
@@ -198,8 +307,8 @@ function createValidateAndCanonicalizeOutputDir({ approvedOutputDirs, getCurrent
                     fs.mkdirSync(canonicalOutputDir, { recursive: true, mode: 0o700 });
                 }
 
-                const postCreateCanonical = fs.realpathSync(canonicalOutputDir);
-                if (postCreateCanonical !== canonicalOutputDir) {
+                const postCreateCanonical = realpathSyncNative(canonicalOutputDir);
+                if (normalizePathForCompare(postCreateCanonical) !== normalizedCanonical) {
                     console.error(`[SECURITY] Directory path changed after creation - possible symlink attack`);
                     return {
                         success: false,
@@ -229,8 +338,12 @@ function createValidateAndCanonicalizeOutputDir({ approvedOutputDirs, getCurrent
 }
 
 module.exports = {
+    realpathSyncNative,
+    normalizePathForCompare,
     sanitizePathInput,
     getCanonicalPath,
     isSensitiveRoot,
+    getSensitiveRootError,
+    isNormalizedPathInSet,
     createValidateAndCanonicalizeOutputDir
 };

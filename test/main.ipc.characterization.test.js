@@ -5,6 +5,7 @@ const os = require('node:os');
 const fs = require('node:fs');
 const { EventEmitter } = require('node:events');
 const Module = require('node:module');
+const { pathToFileURL } = require('node:url');
 
 function bootstrapMainForTests() {
     const mainPath = path.resolve(__dirname, '..', 'main.js');
@@ -37,18 +38,27 @@ function bootstrapMainForTests() {
         quit: () => { }
     };
 
+    const indexHtmlUrl = pathToFileURL(path.resolve(__dirname, '..', 'src', 'index.html')).toString();
+    const powerSaveBlockerCalls = { start: [], stop: [] };
+    let nextBlockerId = 1;
+    const activeBlockers = new Set();
+
     class BrowserWindowStub {
         constructor() {
             this.webContents = {
                 send: (channel, ...args) => {
                     sentIpcMessages.push({ channel, args });
                 },
-                getURL: () => 'file:///Users/test/DateBack_App_Source/src/index.html',
+                getURL: () => indexHtmlUrl,
                 once: (_event, cb) => { if (typeof cb === 'function') cb(); },
                 on: () => { },
                 setWindowOpenHandler: () => { },
-                session: { setPermissionRequestHandler: () => { } },
+                session: {
+                    setPermissionRequestHandler: () => { },
+                    setPermissionCheckHandler: () => { }
+                },
                 mainFrame: {
+                    processId: 1,
                     routingId: 1,
                     frameTreeNodeId: 1
                 }
@@ -76,11 +86,11 @@ function bootstrapMainForTests() {
             }
         },
         shell: {
-            openPath: (targetPath) => {
+            openPath: async (targetPath) => {
                 shellCalls.openPath.push(targetPath);
                 return '';
             },
-            openExternal: (url) => {
+            openExternal: async (url) => {
                 shellCalls.openExternal.push(url);
             },
             showItemInFolder: (targetPath) => {
@@ -93,6 +103,22 @@ function bootstrapMainForTests() {
                 return {};
             },
             setApplicationMenu: () => { }
+        },
+        powerSaveBlocker: {
+            start: (type) => {
+                const id = nextBlockerId++;
+                activeBlockers.add(id);
+                powerSaveBlockerCalls.start.push({ id, type });
+                return id;
+            },
+            stop: (id) => {
+                activeBlockers.delete(id);
+                powerSaveBlockerCalls.stop.push(id);
+            },
+            isStarted: (id) => activeBlockers.has(id)
+        },
+        powerMonitor: {
+            isOnBatteryPower: () => false
         }
     };
 
@@ -149,10 +175,20 @@ function bootstrapMainForTests() {
             sender: latestWebContents,
             senderFrame: {
                 url: latestWebContents ? latestWebContents.getURL() : '',
+                processId: latestWebContents?.mainFrame?.processId,
                 routingId: latestWebContents?.mainFrame?.routingId,
                 frameTreeNodeId: latestWebContents?.mainFrame?.frameTreeNodeId
             }
         }),
+        getPowerSaveBlockerCalls: () => ({
+            start: [...powerSaveBlockerCalls.start],
+            stop: [...powerSaveBlockerCalls.stop]
+        }),
+        resetPowerSaveBlockerCalls: () => {
+            powerSaveBlockerCalls.start.length = 0;
+            powerSaveBlockerCalls.stop.length = 0;
+            activeBlockers.clear();
+        },
         setDialogOpenResult: (result) => {
             dialogOpenResult = result;
         },
@@ -222,6 +258,79 @@ function mkTmpFile(name = 'tmp.txt', contents = '') {
     return filePath;
 }
 
+function buildMinimalZipBuffer(entries) {
+    const localParts = [];
+    const centralParts = [];
+    let offset = 0;
+
+    for (const entry of entries) {
+        const nameBuf = Buffer.from(entry.name, 'utf8');
+        const dataBuf = Buffer.isBuffer(entry.data) ? entry.data : Buffer.from(entry.data || '', 'utf8');
+        const declaredSize = entry.declaredSize !== undefined ? entry.declaredSize : dataBuf.length;
+        const externalAttr = entry.externalAttr !== undefined ? entry.externalAttr : 0;
+
+        const lfh = Buffer.alloc(30);
+        lfh.writeUInt32LE(0x04034b50, 0);
+        lfh.writeUInt16LE(20, 4);
+        lfh.writeUInt16LE(0, 6);
+        lfh.writeUInt16LE(0, 8); // stored
+        lfh.writeUInt32LE(dataBuf.length, 18);
+        lfh.writeUInt32LE(declaredSize, 22);
+        lfh.writeUInt16LE(nameBuf.length, 26);
+        lfh.writeUInt16LE(0, 28);
+
+        localParts.push(lfh, nameBuf, dataBuf);
+
+        const cdh = Buffer.alloc(46);
+        cdh.writeUInt32LE(0x02014b50, 0);
+        cdh.writeUInt16LE(0x0314, 4); // UNIX
+        cdh.writeUInt16LE(20, 6);
+        cdh.writeUInt16LE(0, 8);
+        cdh.writeUInt16LE(0, 10); // stored
+        cdh.writeUInt32LE(dataBuf.length, 20);
+        cdh.writeUInt32LE(declaredSize, 24);
+        cdh.writeUInt16LE(nameBuf.length, 28);
+        cdh.writeUInt16LE(0, 30);
+        cdh.writeUInt16LE(0, 32);
+        cdh.writeUInt32LE(externalAttr, 38);
+        cdh.writeUInt32LE(offset, 42);
+
+        centralParts.push(cdh, nameBuf);
+        offset += lfh.length + nameBuf.length + dataBuf.length;
+    }
+
+    const cdBuf = Buffer.concat(centralParts);
+    const eocd = Buffer.alloc(22);
+    eocd.writeUInt32LE(0x06054b50, 0);
+    eocd.writeUInt16LE(entries.length, 8);
+    eocd.writeUInt16LE(entries.length, 10);
+    eocd.writeUInt32LE(cdBuf.length, 12);
+    eocd.writeUInt32LE(offset, 16);
+    eocd.writeUInt16LE(0, 20);
+
+    return Buffer.concat([...localParts, cdBuf, eocd]);
+}
+
+function writeMinimalSnapchatZip(filePath, memoriesCount = 1) {
+    const items = Array.from({ length: memoriesCount }, () => ({}));
+    const buf = buildMinimalZipBuffer([
+        {
+            name: 'json/memories_history.json',
+            data: JSON.stringify({ 'Saved Media': items })
+        }
+    ]);
+    fs.writeFileSync(filePath, buf);
+    return filePath;
+}
+
+function mkTmpSnapchatZip(name = 'snap.zip', memoriesCount = 1) {
+    const filePath = path.join(
+        fs.realpathSync(os.tmpdir()),
+        `dateback-${Date.now()}-${Math.random().toString(16).slice(2)}-${name}`
+    );
+    return writeMinimalSnapchatZip(filePath, memoriesCount);
+}
+
 function rmTmp(targetPath) {
     if (!targetPath || !fs.existsSync(targetPath)) {
         return;
@@ -268,6 +377,13 @@ function makeSpawnRecorder() {
     };
 }
 
+async function waitForCondition(predicate, timeoutMs = 500) {
+    const deadline = Date.now() + timeoutMs;
+    while (!predicate() && Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 2));
+    }
+}
+
 function allowStartZipPath(canonicalZipPath) {
     return () => ({ success: true, canonicalZipPath });
 }
@@ -288,7 +404,7 @@ async function approveFolderSelection(targetPath, purpose) {
     assert.equal(selected, targetPath);
 }
 
-const { handlers, createAuthorizedEvent, setDialogOpenResult, getLatestMenuTemplate, getMessageBoxCalls, resetMessageBoxCalls, getShellCalls, resetShellCalls, getSentIpcMessages, resetSentIpcMessages, restoreEnv } = bootstrapMainForTests();
+const { handlers, createAuthorizedEvent, setDialogOpenResult, getLatestMenuTemplate, getMessageBoxCalls, resetMessageBoxCalls, getShellCalls, resetShellCalls, getSentIpcMessages, resetSentIpcMessages, getPowerSaveBlockerCalls, resetPowerSaveBlockerCalls, restoreEnv } = bootstrapMainForTests();
 
 function killLeakedCaffeinateProcesses() {
     const handles = typeof process._getActiveHandles === 'function' ? process._getActiveHandles() : [];
@@ -316,6 +432,7 @@ test.afterEach(() => {
     resetMessageBoxCalls();
     resetShellCalls();
     resetSentIpcMessages();
+    resetPowerSaveBlockerCalls();
     killLeakedCaffeinateProcesses();
 });
 
@@ -372,7 +489,7 @@ test('start-processing returns MODE_CONFLICT for auto+manual enabled', async () 
 });
 
 test('start-processing happy path uses organizer args and spawn options', async () => {
-    const tmpZipPath = mkTmpFile('start.zip', 'zip');
+    const tmpZipPath = mkTmpSnapchatZip('start.zip', 1);
     const spawnRecorder = makeSpawnRecorder();
     const expectedCliArgs = ['--sentinel-start'];
     const previousSecret = process.env.DATEBACK_SECRET_SHOULD_NOT_LEAK;
@@ -416,7 +533,7 @@ test('start-processing happy path uses organizer args and spawn options', async 
             resumeMode: 'skip',
             autoUpload: false
         });
-        await new Promise((resolve) => setImmediate(resolve));
+        await waitForCondition(() => spawnRecorder.calls.some((c) => c.command === 'dummy-organizer'));
 
         const organizerCall = spawnRecorder.calls.find((c) => c.command === 'dummy-organizer');
         assert.ok(organizerCall, `expected organizer spawn call, saw: ${JSON.stringify(spawnRecorder.calls.map(c => ({ command: c.command, args: c.args })))}`);
@@ -500,7 +617,7 @@ test('start-processing rejects unapproved auto-upload destination directory', as
     const outputDir = path.join(tmpRoot, 'output');
     const destinationDir = path.join(tmpRoot, 'destination');
     const tmpZipPath = path.join(tmpRoot, 'auto-destination.zip');
-    fs.writeFileSync(tmpZipPath, 'zip');
+    writeMinimalSnapchatZip(tmpZipPath, 1);
 
     try {
         withAppHome(tmpRoot);
@@ -541,7 +658,7 @@ test('start-processing does not create unapproved auto-upload destination direct
     const destinationDir = path.join(tmpRoot, 'destination-that-must-not-exist');
     const tmpZipPath = path.join(homeDir, 'Downloads', 'auto-destination.zip');
     fs.mkdirSync(path.dirname(tmpZipPath), { recursive: true });
-    fs.writeFileSync(tmpZipPath, 'zip');
+    writeMinimalSnapchatZip(tmpZipPath, 1);
 
     try {
         withAppHome(homeDir);
@@ -572,7 +689,7 @@ test('start-processing rejects unapproved auto-upload staging directory', async 
     const destinationDir = path.join(tmpRoot, 'destination');
     const stagingDir = path.join(tmpRoot, 'staging');
     const tmpZipPath = path.join(tmpRoot, 'auto-staging.zip');
-    fs.writeFileSync(tmpZipPath, 'zip');
+    writeMinimalSnapchatZip(tmpZipPath, 1);
 
     try {
         withAppHome(tmpRoot);
@@ -616,7 +733,7 @@ test('start-processing does not create unapproved auto-upload staging directory'
     const stagingDir = path.join(tmpRoot, 'staging-that-must-not-exist');
     const tmpZipPath = path.join(homeDir, 'Downloads', 'auto-staging.zip');
     fs.mkdirSync(path.dirname(tmpZipPath), { recursive: true });
-    fs.writeFileSync(tmpZipPath, 'zip');
+    writeMinimalSnapchatZip(tmpZipPath, 1);
 
     try {
         withAppHome(homeDir);
@@ -649,7 +766,7 @@ test('start-processing accepts approved auto-upload destination and staging dire
     const destinationDir = path.join(tmpRoot, 'destination');
     const stagingDir = path.join(tmpRoot, 'staging');
     const tmpZipPath = path.join(tmpRoot, 'auto-approved.zip');
-    fs.writeFileSync(tmpZipPath, 'zip');
+    writeMinimalSnapchatZip(tmpZipPath, 1);
 
     try {
         withAppHome(tmpRoot);
@@ -706,35 +823,26 @@ test('start-processing rejects Windows drive and share roots as output directori
     }
 });
 
-test('start-processing does not start caffeinate before zip validation succeeds', async () => {
+test('start-processing does not start sleep prevention before zip validation succeeds', async () => {
     const tmpRoot = mkTmpDirReal('dateback-invalid-start-');
     const outputDir = path.join(tmpRoot, 'output');
-    let caffeinateStarted = false;
 
     try {
         await approveFolderSelection(outputDir, 'output');
-        withOverrides({
-            spawn: (command) => {
-                if (command === 'caffeinate') {
-                    caffeinateStarted = true;
-                }
-                return createFakeProc();
-            }
-        });
 
         const result = await callHandler('start-processing', createAuthorizedEvent(), {
             zipPath: path.join(tmpRoot, 'missing.zip'),
             outputDir
         });
         assert.equal(result.success, false);
-        assert.equal(caffeinateStarted, false);
+        assert.equal(getPowerSaveBlockerCalls().start.length, 0);
     } finally {
         cleanupTmp([tmpRoot]);
     }
 });
 
 test('start-processing forwards runtime disk_full events and returns structured disk-full failure', async () => {
-    const tmpZipPath = mkTmpFile('disk-full-start.zip', 'zip');
+    const tmpZipPath = mkTmpSnapchatZip('disk-full-start.zip', 1);
     const spawnRecorder = makeSpawnRecorder();
 
     withOverrides({
@@ -767,7 +875,7 @@ test('start-processing forwards runtime disk_full events and returns structured 
         resumeMode: 'skip',
         autoUpload: false
     });
-    await new Promise((resolve) => setImmediate(resolve));
+    await waitForCondition(() => spawnRecorder.calls.some((c) => c.command === 'dummy-organizer'));
 
     const organizerCall = spawnRecorder.calls.find((c) => c.command === 'dummy-organizer');
     assert.ok(organizerCall);
@@ -806,7 +914,7 @@ test('start-processing forwards runtime disk_full events and returns structured 
 });
 
 test('start-processing call-shape preserves resolveOrganizerCommand and runOrganizerSubprocess inputs', async () => {
-    const tmpZipPath = mkTmpFile('call-shape-start.zip', 'zip');
+    const tmpZipPath = mkTmpSnapchatZip('call-shape-start.zip', 1);
     const tmpOutDir = mkTmpDirReal('dateback-call-shape-start-');
     const expectedArgs = ['--expected-start-1', '--expected-start-2'];
     const captured = {
@@ -1004,7 +1112,7 @@ test('retry-corrupted call-shape preserves resolveOrganizerCommand and runOrgani
         assert.deepEqual(result, { success: true });
         assert.deepEqual(captured.resolveOrganizerCommand, { isDev: true, args: expectedRetryArgs });
         assert.equal(captured.runOrganizerSubprocess.mode, 'retry');
-        assert.equal(captured.runOrganizerSubprocess.sessionOutputDir, undefined);
+        assert.equal(captured.runOrganizerSubprocess.sessionOutputDir, tmpOutDir);
         assert.equal(captured.runOrganizerSubprocess.organizer.command, 'dummy');
         assert.deepEqual(captured.runOrganizerSubprocess.organizer.args, expectedRetryArgs);
         assert.equal(captured.runOrganizerSubprocess.env.FFMPEG_PATH, '/ffmpeg');
@@ -1015,7 +1123,7 @@ test('retry-corrupted call-shape preserves resolveOrganizerCommand and runOrgani
 
 test('start-processing rejects a concurrent spawn while a job is already running', async () => {
     const spawnRecorder = makeSpawnRecorder();
-    const tmpZipPath = mkTmpFile('sentinel.zip', 'PK\x03\x04');
+    const tmpZipPath = mkTmpSnapchatZip('sentinel.zip', 1);
     const tmpOutDir = mkTmpDirReal('dateback-concurrent-guard-');
 
     withOverrides({
@@ -1048,7 +1156,7 @@ test('start-processing rejects a concurrent spawn while a job is already running
         resumeMode: 'skip',
         autoUpload: false
     });
-    await new Promise((resolve) => setImmediate(resolve));
+    await waitForCondition(() => spawnRecorder.calls.some((c) => c.command === 'dummy-organizer'));
 
     const firstCall = spawnRecorder.calls.find((c) => c.command === 'dummy-organizer');
     assert.ok(firstCall, 'expected the first run to actually spawn');
@@ -1120,7 +1228,7 @@ test('retry-corrupted rejects a concurrent spawn while a job is already running'
 });
 
 test('start-processing session output dir is active during run and cleared after close', async () => {
-    const tmpZipPath = mkTmpFile('lifecycle.zip', 'zip');
+    const tmpZipPath = mkTmpSnapchatZip('lifecycle.zip', 1);
     const tmpOutDir = mkTmpDirReal('dateback-out-');
     const spawnRecorder = makeSpawnRecorder();
 
@@ -1154,7 +1262,7 @@ test('start-processing session output dir is active during run and cleared after
         resumeMode: 'skip',
         autoUpload: false
     });
-    await new Promise((resolve) => setImmediate(resolve));
+    await waitForCondition(() => spawnRecorder.calls.some((c) => c.command === 'dummy-organizer'));
 
     const organizerCall = spawnRecorder.calls.find((c) => c.command === 'dummy-organizer');
     assert.ok(organizerCall, 'expected organizer spawn call for lifecycle test');
@@ -1183,26 +1291,23 @@ test('validate-zip rejects non-zip paths with exact message', async () => {
 });
 
 test('validate-zip blocks zip-slip entries with exact error', async () => {
-    withOverrides({
-        fsLstatSync: () => ({
-            isFile: () => true,
-            isSymbolicLink: () => false
-        }),
-        AdmZip: function MockAdmZip() {
-            return {
-                getEntries: () => ([
-                    { entryName: '../evil.txt', header: { size: 1 } }
-                ])
-            };
-        }
-    });
+    const homeDir = mkTmpDirReal('dateback-zipslip-home-');
+    const zipPath = path.join(homeDir, 'mock.zip');
+    fs.writeFileSync(zipPath, buildMinimalZipBuffer([
+        { name: '../evil.txt', data: 'x' }
+    ]));
 
-    const result = await callHandler('validate-zip', createAuthorizedEvent(), '/home/test/mock.zip');
-    assert.deepEqual(result, {
-        found: false,
-        error: 'ZIP contains invalid file paths (path traversal detected). Please use a legitimate Snapchat export.',
-        count: 0
-    });
+    try {
+        withAppHome(homeDir);
+        const result = await callHandler('validate-zip', createAuthorizedEvent(), zipPath);
+        assert.deepEqual(result, {
+            found: false,
+            error: 'ZIP contains invalid file paths (path traversal detected). Please use a legitimate Snapchat export.',
+            count: 0
+        });
+    } finally {
+        cleanupTmp([homeDir]);
+    }
 });
 
 test('validate-zip rejects unapproved ZIP paths outside the home directory', async () => {
@@ -1221,55 +1326,28 @@ test('validate-zip rejects unapproved ZIP paths outside the home directory', asy
 });
 
 test('validate-zip rejects an oversized memories_history.json entry before reading it', async () => {
-    // GHSA-xcpc-8h2w-3j85: adm-zip's entry.getData() does
-    // Buffer.alloc(declaredSize) with no bound. This app's own 500MB
-    // per-entry cap already limits the blast radius, but the JSON entry
-    // itself never needs to be anywhere near that large -- so it gets a
-    // much tighter cap, checked before getData() is ever called.
-    let getDataCalls = 0;
-    withOverrides({
-        fsLstatSync: () => ({
-            isFile: () => true,
-            isSymbolicLink: () => false
-        }),
-        AdmZip: function MockAdmZip() {
-            return {
-                getEntries: () => ([
-                    {
-                        entryName: 'json/memories_history.json',
-                        header: { size: 200 * 1024 * 1024 }, // under the 500MB generic cap, over the JSON-specific one
-                        getData: () => {
-                            getDataCalls += 1;
-                            return Buffer.from('{}');
-                        }
-                    }
-                ])
-            };
+    const homeDir = mkTmpDirReal('dateback-oversized-json-home-');
+    const zipPath = path.join(homeDir, 'oversized.zip');
+    fs.writeFileSync(zipPath, buildMinimalZipBuffer([
+        {
+            name: 'json/memories_history.json',
+            data: '{}',
+            declaredSize: 200 * 1024 * 1024 // under the 500MB generic cap, over the 100MB JSON cap
         }
-    });
+    ]));
 
-    const result = await callHandler('validate-zip', createAuthorizedEvent(), '/home/test/mock.zip');
-    assert.equal(result.found, false);
-    assert.match(result.error, /memories_history\.json.*too large/i);
-    assert.equal(getDataCalls, 0, 'getData() must never be called on an oversized JSON entry');
+    try {
+        withAppHome(homeDir);
+        const result = await callHandler('validate-zip', createAuthorizedEvent(), zipPath);
+        assert.equal(result.found, false);
+        assert.match(result.error, /memories_history\.json.*too large/i);
+    } finally {
+        cleanupTmp([homeDir]);
+    }
 });
 
 test('select-zip-or-folder approves selected ZIP paths outside the home directory for validation', async () => {
-    const tmpZip = mkTmpFile('selected-outside-home.zip', 'zip bytes');
-
-    withOverrides({
-        AdmZip: function MockAdmZip() {
-            return {
-                getEntries: () => ([
-                    {
-                        entryName: 'json/memories_history.json',
-                        header: { size: 24 },
-                        getData: () => Buffer.from(JSON.stringify({ 'Saved Media': [{}] }))
-                    }
-                ])
-            };
-        }
-    });
+    const tmpZip = mkTmpSnapchatZip('selected-outside-home.zip', 1);
 
     try {
         setDialogOpenResult({ canceled: false, filePaths: [tmpZip] });
@@ -1400,7 +1478,7 @@ test('open-folder rejects unapproved directories', async () => {
 });
 
 test('open-folder allows the same outputDir after successful start-processing validation', async () => {
-    const tmpZipPath = mkTmpFile('open-folder-approved-by-start.zip', 'zip');
+    const tmpZipPath = mkTmpSnapchatZip('open-folder-approved-by-start.zip', 1);
     const tmpOutDir = mkTmpDirReal('dateback-open-folder-approved-');
 
     withOverrides({
@@ -1541,6 +1619,7 @@ test('get-resume-manifest returns zipMatch true for matching primary and compani
     fs.writeFileSync(path.join(outputDir, '.batch_progress.json'), JSON.stringify(manifest), 'utf8');
 
     try {
+        withAppHome(tmpRoot);
         await approveFolderSelection(outputDir);
         const result = await callHandler('get-resume-manifest', createAuthorizedEvent(), { outputDir, zipPath: primaryZip });
         assert.equal(result.success, true);
@@ -1568,6 +1647,7 @@ test('get-resume-manifest returns zipMatch false when a companion ZIP changes', 
     writeFileWithMtime(companionZip, 'changed-companion-zip', 1700000002);
 
     try {
+        withAppHome(tmpRoot);
         await approveFolderSelection(outputDir);
         const result = await callHandler('get-resume-manifest', createAuthorizedEvent(), { outputDir, zipPath: primaryZip });
         assert.equal(result.success, true);
@@ -1594,6 +1674,7 @@ test('get-resume-manifest returns zipMatch false when a companion ZIP is missing
     fs.unlinkSync(companionZip);
 
     try {
+        withAppHome(tmpRoot);
         await approveFolderSelection(outputDir);
         const result = await callHandler('get-resume-manifest', createAuthorizedEvent(), { outputDir, zipPath: primaryZip });
         assert.equal(result.success, true);
@@ -1698,7 +1779,7 @@ test('clear-output-folder returns explicit nested symlink error without unlinkin
 });
 
 test('start-processing cleanup only targets the tracked worker pid from the worker state file', async () => {
-    const tmpZipPath = mkTmpFile('tracked-worker.zip', 'zip');
+    const tmpZipPath = mkTmpSnapchatZip('tracked-worker.zip', 1);
     const tmpOutDir = mkTmpDirReal('dateback-tracked-worker-out-');
     const tmpUserDataDir = mkTmpDirReal('dateback-tracked-worker-userdata-');
     const workerStatePath = path.join(tmpUserDataDir, 'organizer-worker-state.json');
@@ -1771,7 +1852,7 @@ test('start-processing cleanup only targets the tracked worker pid from the work
             resumeMode: 'skip',
             autoUpload: false
         });
-        await new Promise((resolve) => setImmediate(resolve));
+        await waitForCondition(() => spawnCalls.some((call) => call.command === 'python3'));
 
         const organizerCall = spawnCalls.find((call) => call.command === 'python3');
         assert.ok(organizerCall, `expected organizer spawn call, saw ${JSON.stringify(spawnCalls.map(({ command, args }) => ({ command, args })))}`);
@@ -1779,7 +1860,7 @@ test('start-processing cleanup only targets the tracked worker pid from the work
 
         const result = await promise;
         assert.deepEqual(result, { success: true });
-        assert.deepEqual(processKillCalls, [{ pid: 4242, signal: 'SIGTERM' }]);
+        assert.deepEqual(processKillCalls, [{ pid: -4242, signal: 'SIGTERM' }]);
         assert.ok(!spawnSyncCalls.some((call) => call.command === 'pkill' && call.args[0] === '-x'));
         assert.ok(!spawnSyncCalls.some((call) => call.command === 'taskkill'));
         assert.equal(fs.existsSync(workerStatePath), false);
@@ -1789,7 +1870,7 @@ test('start-processing cleanup only targets the tracked worker pid from the work
 });
 
 test('start-processing cleanup ignores tracked worker state when only a generic interpreter command matches', async () => {
-    const tmpZipPath = mkTmpFile('tracked-worker-generic.zip', 'zip');
+    const tmpZipPath = mkTmpSnapchatZip('tracked-worker-generic.zip', 1);
     const tmpOutDir = mkTmpDirReal('dateback-tracked-worker-generic-out-');
     const tmpUserDataDir = mkTmpDirReal('dateback-tracked-worker-generic-userdata-');
     const workerStatePath = path.join(tmpUserDataDir, 'organizer-worker-state.json');
@@ -1858,7 +1939,7 @@ test('start-processing cleanup ignores tracked worker state when only a generic 
             resumeMode: 'skip',
             autoUpload: false
         });
-        await new Promise((resolve) => setImmediate(resolve));
+        await waitForCondition(() => spawnCalls.some((call) => call.command === 'python3'));
 
         const organizerCall = spawnCalls.find((call) => call.command === 'python3');
         assert.ok(organizerCall, `expected organizer spawn call, saw ${JSON.stringify(spawnCalls.map(({ command, args }) => ({ command, args })))}`);
@@ -1884,7 +1965,7 @@ test('resume-batch returns no active session when not processing', async () => {
 });
 
 test('resume-batch happy path writes signal file in active session dir', async () => {
-    const tmpZipPath = mkTmpFile('resume.zip', 'zip');
+    const tmpZipPath = mkTmpSnapchatZip('resume.zip', 1);
     const tmpOutDir = mkTmpDirReal('dateback-resume-out-');
     const spawnRecorder = makeSpawnRecorder();
     withOverrides({
@@ -1917,7 +1998,7 @@ test('resume-batch happy path writes signal file in active session dir', async (
         resumeMode: 'skip',
         autoUpload: false
     });
-    await new Promise((resolve) => setImmediate(resolve));
+    await waitForCondition(() => spawnRecorder.calls.some((c) => c.command === 'dummy-organizer'));
 
     const organizerCall = spawnRecorder.calls.find((c) => c.command === 'dummy-organizer');
     assert.ok(organizerCall, 'expected organizer spawn call for resume happy path test');
@@ -1938,7 +2019,7 @@ test('resume-batch happy path writes signal file in active session dir', async (
 });
 
 test('select-folder rejects unauthorized sender', async () => {
-    await expectUnauthorized('select-folder', undefined, { success: false, error: 'Unauthorized sender' });
+    await expectUnauthorized('select-folder', undefined, null);
 });
 
 test('select-folder returns null when no folder is selected', async () => {
@@ -2042,4 +2123,176 @@ test('free build does not register license activation IPC handlers', () => {
     assert.equal(handlers.has('validate-license'), false);
     assert.equal(handlers.has('get-license-status'), false);
     assert.equal(handlers.has('clear-license'), false);
+});
+
+test('open-url rejects plain http: protocol (https and mailto only)', async () => {
+    const result = await callHandler('open-url', createAuthorizedEvent(), 'http://dateback.app/');
+    assert.deepEqual(result, { success: false, error: 'Protocol http: is not allowed' });
+});
+
+test('select-folder shows native warning dialog and returns null for sensitive roots', async () => {
+    const homeDir = mkTmpDirReal('dateback-select-sensitive-');
+    const docsDir = path.join(homeDir, 'Documents');
+    fs.mkdirSync(docsDir, { recursive: true });
+
+    try {
+        withAppHome(homeDir);
+        setDialogOpenResult({ canceled: false, filePaths: [docsDir] });
+        const selected = await callHandler('select-folder', createAuthorizedEvent(), 'output');
+        assert.equal(selected, null);
+        assert.equal(getMessageBoxCalls().length, 1);
+    } finally {
+        cleanupTmp([homeDir]);
+    }
+});
+
+test('get-defaults approves default output directory so clear-output-folder works in a fresh session', async () => {
+    const homeDir = mkTmpDirReal('dateback-defaults-home-');
+    const defaultOut = path.join(homeDir, 'Pictures', 'SnapchatMemories');
+    fs.mkdirSync(defaultOut, { recursive: true });
+    fs.writeFileSync(path.join(defaultOut, '.batch_progress.json'), '{}', 'utf8');
+
+    try {
+        withAppHome(homeDir);
+        const defaults = await callHandler('get-defaults', createAuthorizedEvent());
+        assert.equal(defaults.outputDir, defaultOut);
+
+        const clearRes = await callHandler('clear-output-folder', createAuthorizedEvent(), { outputDir: defaultOut });
+        assert.deepEqual(clearRes, { success: true });
+        assert.equal(fs.existsSync(path.join(defaultOut, '.batch_progress.json')), false);
+    } finally {
+        cleanupTmp([homeDir]);
+    }
+});
+
+test('discover-zip-set tracks ZIP folder as reveal-only, handles uppercase .ZIP, and skips broken symlinks', async () => {
+    const homeDir = mkTmpDirReal('dateback-discover-home-');
+    const zipFolder = path.join(homeDir, 'Exports');
+    fs.mkdirSync(zipFolder, { recursive: true });
+    const primaryUpper = path.join(zipFolder, 'mydata~5555.ZIP');
+    const companion = path.join(zipFolder, 'mydata~5555-2.zip');
+    const brokenLink = path.join(zipFolder, 'mydata~9999.zip');
+    writeMinimalSnapchatZip(primaryUpper, 2);
+    fs.writeFileSync(companion, 'companion');
+    try {
+        fs.symlinkSync(path.join(zipFolder, 'does-not-exist.zip'), brokenLink);
+    } catch {
+        // Ignore on filesystems without symlink support
+    }
+
+    try {
+        withAppHome(homeDir);
+        const res = await callHandler('discover-zip-set', createAuthorizedEvent(), { expand: false, folderPath: zipFolder });
+        assert.equal(res.success, true);
+        assert.equal(path.basename(res.primaryPath), 'mydata~5555.ZIP');
+        assert.equal(res.companionPaths.length, 1);
+        assert.equal(res.needsOrganizing, false);
+
+        // Reveal-only: open-folder succeeds
+        const openRes = await callHandler('open-folder', createAuthorizedEvent(), zipFolder);
+        assert.deepEqual(openRes, { success: true });
+
+        // Never grants write/delete: clear-output-folder must reject it
+        const clearRes = await callHandler('clear-output-folder', createAuthorizedEvent(), { outputDir: zipFolder });
+        assert.equal(clearRes.success, false);
+        assert.match(clearRes.error, /not approved/i);
+    } finally {
+        cleanupTmp([homeDir]);
+    }
+});
+
+test('organize-zip-set rejects symlinked ZIP files before moving or creating destination', async (t) => {
+    const homeDir = mkTmpDirReal('dateback-organize-symlink-');
+    const sourceDir = path.join(homeDir, 'Downloads');
+    const secretFile = path.join(homeDir, 'secret.txt');
+    const symlinkZip = path.join(sourceDir, 'mydata~1234.zip');
+    fs.mkdirSync(sourceDir, { recursive: true });
+    fs.writeFileSync(secretFile, 'do-not-move');
+
+    try {
+        fs.symlinkSync(secretFile, symlinkZip);
+    } catch (e) {
+        cleanupTmp([homeDir]);
+        t.skip(`Symlink creation unavailable: ${e.message}`);
+        return;
+    }
+
+    try {
+        withAppHome(homeDir);
+        const res = await callHandler('organize-zip-set', createAuthorizedEvent(), {
+            zipPaths: [symlinkZip],
+            destFolderName: 'Organized'
+        });
+        assert.equal(res.success, false);
+        assert.match(res.error, /Not a regular file/i);
+        assert.equal(fs.existsSync(secretFile), true);
+        assert.equal(fs.existsSync(path.join(homeDir, 'Pictures', 'SnapchatMemories', 'Organized')), false);
+    } finally {
+        cleanupTmp([homeDir]);
+    }
+});
+
+test('stop-processing stops an active retry-corrupted worker and clear-output-folder rejects while running', async () => {
+    const tmpOutDir = mkTmpDirReal('dateback-stop-retry-');
+    const spawnRecorder = makeSpawnRecorder();
+    const processKillCalls = [];
+
+    withOverrides({
+        validateSender: () => true,
+        validateAndCanonicalizeOutputDir: () => ({ success: true, canonicalOutputDir: tmpOutDir }),
+        resolveAndValidateAutoUploadOptions: async () => ({
+            success: true,
+            options: {
+                autoUploadEnabled: false,
+                normalizedUploadMode: 'copy',
+                resolvedCacheGb: 5,
+                resolvedCacheLowGb: 3,
+                resolvedMaxUploadRetries: 20,
+                providedStagingDir: false,
+                canonicalDestinationDir: null,
+                canonicalStagingDir: null
+            }
+        }),
+        fsExistsSync: () => true,
+        buildOrganizerArgsForRetry: () => ['--retry-stop-test'],
+        resolveOrganizerCommand: () => ({ command: 'dummy-retry', args: ['--retry-stop-test'], ffmpegPath: '/ffmpeg' }),
+        processKill: (pid, signal) => processKillCalls.push({ pid, signal }),
+        spawn: (cmd, args, opts) => {
+            const proc = spawnRecorder.spawnStub(cmd, args, opts);
+            proc.pid = 8888;
+            return proc;
+        }
+    });
+
+    try {
+        const retryPromise = callHandler('retry-corrupted', createAuthorizedEvent(), { outputDir: tmpOutDir });
+        await waitForCondition(() => spawnRecorder.calls.some((c) => c.command === 'dummy-retry'));
+
+        // clear-output-folder must reject while running
+        const clearDuringJob = await callHandler('clear-output-folder', createAuthorizedEvent(), { outputDir: tmpOutDir });
+        assert.deepEqual(clearDuringJob, { success: false, error: 'A job is currently running.' });
+
+        // stop-processing must stop the retry worker
+        const stopRes = await callHandler('stop-processing', createAuthorizedEvent());
+        assert.deepEqual(stopRes, { success: true });
+        if (process.platform !== 'win32') {
+            assert.deepEqual(processKillCalls, [{ pid: -8888, signal: 'SIGTERM' }]);
+        }
+
+        // Complete exit
+        const retryCall = spawnRecorder.calls.find((c) => c.command === 'dummy-retry');
+        retryCall.proc.emit('close', 0);
+        const retryRes = await retryPromise;
+        assert.deepEqual(retryRes, { success: true, stopped: true });
+    } finally {
+        cleanupTmp([tmpOutDir]);
+    }
+});
+
+test('check-battery-status uses powerMonitor.isOnBatteryPower()', async () => {
+    withOverrides({
+        powerMonitor: { isOnBatteryPower: () => true }
+    });
+    const res = await callHandler('check-battery-status', createAuthorizedEvent());
+    assert.deepEqual(res, { success: true, onBattery: true });
 });

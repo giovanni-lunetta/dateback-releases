@@ -24,7 +24,7 @@ function normalizeOptionalPath(value) {
     if (!trimmed) {
         return '';
     }
-    if (trimmed.includes('\0') || trimmed.includes('\n')) {
+    if (trimmed.includes('\0') || trimmed.includes('\n') || trimmed.includes('\r')) {
         throw new Error('Path contains invalid characters');
     }
     return trimmed;
@@ -49,6 +49,8 @@ function normalizeFolderPurpose(value) {
 
 // Expose protected methods to the renderer process
 contextBridge.exposeInMainWorld('api', {
+    platform: process.platform,
+
     // File dialogs
     selectZipOrFolder: () => ipcRenderer.invoke('select-zip-or-folder'),
     getPathForFile: (file) => webUtils.getPathForFile(file),

@@ -37,7 +37,7 @@ function validateExternalUrlPolicy(rawUrl) {
         return null;
     }
 
-    if (parsedUrl.protocol === 'http:' || parsedUrl.protocol === 'https:') {
+    if (parsedUrl.protocol === 'https:') {
         const hostname = parsedUrl.hostname.toLowerCase().replace(/\.$/, '');
         if (!ALLOWED_EXTERNAL_HOSTS.has(hostname)) {
             return { success: false, error: 'URL host is not allowed' };
@@ -49,7 +49,7 @@ function validateExternalUrlPolicy(rawUrl) {
 }
 
 // Security: Safely open external URLs with protocol, host, and recipient allowlists.
-function openExternalSafely(rawUrl) {
+async function openExternalSafely(rawUrl) {
     const policyResponse = validateExternalUrlPolicy(rawUrl);
     if (policyResponse) {
         console.error(`[SECURITY] Blocked openExternal: ${policyResponse.error}`);
@@ -64,8 +64,13 @@ function openExternalSafely(rawUrl) {
         return { success: false, error: 'Invalid URL' };
     }
 
-    shell.openExternal(parsedUrl.toString());
-    return { success: true };
+    try {
+        await shell.openExternal(parsedUrl.toString());
+        return { success: true };
+    } catch (err) {
+        console.error(`[SECURITY] shell.openExternal failed: ${err?.message || err}`);
+        return { success: false, error: err?.message || 'Failed to open external URL' };
+    }
 }
 
 module.exports = {

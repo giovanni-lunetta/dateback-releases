@@ -1,0 +1,214 @@
+name: Build LGPL FFmpeg Binaries
+
+on:
+  workflow_dispatch:
+    inputs:
+      ffmpeg_version:
+        description: "FFmpeg release version to build for macOS (e.g. 8.1.1)"
+        required: false
+        default: "8.1.1"
+
+permissions:
+  contents: read
+
+jobs:
+  build-macos:
+    strategy:
+      matrix:
+        include:
+          - arch: arm64
+            runner: macos-14
+            expected_lipo: arm64
+          - arch: x64
+            runner: macos-15-intel
+            expected_lipo: x86_64
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+
+    steps:
+      - name: Install build tools (nasm / pkg-config)
+        run: brew install nasm pkg-config
+
+      - name: Download FFmpeg source tarball
+        env:
+          FFMPEG_VERSION: ${{ inputs.ffmpeg_version || '8.1.1' }}
+        run: |
+          set -euo pipefail
+          mkdir -p ffmpeg-build/out
+          cd ffmpeg-build
+          curl -fsSL "https://ffmpeg.org/releases/ffmpeg-${FFMPEG_VERSION}.tar.xz" -o "ffmpeg-${FFMPEG_VERSION}.tar.xz"
+          curl -fsSL "https://ffmpeg.org/releases/ffmpeg-${FFMPEG_VERSION}.tar.xz.asc" -o "ffmpeg-${FFMPEG_VERSION}.tar.xz.asc"
+          tar -xf "ffmpeg-${FFMPEG_VERSION}.tar.xz"
+          shasum -a 256 "ffmpeg-${FFMPEG_VERSION}.tar.xz" | tee out/SOURCE_SHA256.txt
+
+      - name: Configure and compile minimal LGPL-2.1 FFmpeg
+        env:
+          FFMPEG_VERSION: ${{ inputs.ffmpeg_version || '8.1.1' }}
+        run: |
+          set -euo pipefail
+          cd "ffmpeg-build/ffmpeg-${FFMPEG_VERSION}"
+          ./configure \
+            --prefix="$(pwd)/../install" \
+            --disable-gpl \
+            --disable-nonfree \
+            --disable-version3 \
+            --disable-debug \
+            --disable-doc \
+            --disable-ffplay \
+            --disable-ffprobe \
+            --disable-autodetect \
+            --enable-static \
+            --disable-shared \
+            --enable-videotoolbox \
+            --enable-audiotoolbox \
+            --enable-zlib \
+            --enable-bzlib \
+            --enable-iconv
+          make -j"$(sysctl -n hw.ncpu)"
+          make install
+          cp ../install/bin/ffmpeg ../out/ffmpeg
+
+      - name: Verify LGPL-2.1 license, architecture, zero Homebrew dylibs, and smoke test
+        env:
+          EXPECTED_LIPO: ${{ matrix.expected_lipo }}
+          FFMPEG_VERSION: ${{ inputs.ffmpeg_version || '8.1.1' }}
+        run: |
+          set -euo pipefail
+          BIN="ffmpeg-build/out/ffmpeg"
+          chmod +x "$BIN"
+
+          ARCHS=$(lipo -archs "$BIN")
+          echo "Mach-O archs: $ARCHS"
+          test "$ARCHS" = "$EXPECTED_LIPO"
+
+          echo "=== Linked libraries ==="
+          OTOOL_OUT=$(otool -L "$BIN")
+          echo "$OTOOL_OUT"
+          if echo "$OTOOL_OUT" | grep -E "/opt/homebrew|/usr/local"; then
+            echo "ERROR: Binary links non-system Homebrew dylibs!" >&2
+            exit 1
+          fi
+
+          echo "=== License check ==="
+          LIC=$("$BIN" -hide_banner -L)
+          echo "$LIC"
+          echo "$LIC" | grep -qi "Lesser General Public License"
+          echo "$LIC" | grep -qi "version 2.1"
+          if echo "$LIC" | grep -qi "version 3"; then
+            echo "ERROR: Unexpected GPLv3/LGPLv3 license detected!" >&2
+            exit 1
+          fi
+
+          echo "=== Encoders check ==="
+          "$BIN" -hide_banner -encoders | grep -E "h264_videotoolbox|mpeg4"
+
+          echo "=== Smoke test (remux + metadata) ==="
+          TMPDIR_TEST=$(mktemp -d)
+          "$BIN" -nostdin -y -f lavfi -i testsrc=duration=1:size=320x240:rate=15 -c:v mpeg4 "$TMPDIR_TEST/in.mp4"
+          "$BIN" -nostdin -y -i "$TMPDIR_TEST/in.mp4" -map 0 -map_metadata 0 -c copy -metadata creation_time=2024-01-02T03:04:05.000000Z "$TMPDIR_TEST/out.mp4"
+          test -s "$TMPDIR_TEST/out.mp4"
+
+          {
+            echo "Binary: mac-${{ matrix.arch }}/ffmpeg"
+            echo "FFmpeg Version: ${FFMPEG_VERSION}"
+            echo "License: LGPL-2.1-or-later"
+            "$BIN" -version | head -n 3
+            shasum -a 256 "$BIN"
+          } > ffmpeg-build/out/BUILD_INFO.txt
+          cat ffmpeg-build/out/BUILD_INFO.txt
+
+      - name: Upload macOS LGPL FFmpeg artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ffmpeg-lgpl-mac-${{ matrix.arch }}
+          path: |
+            ffmpeg-build/out/ffmpeg
+            ffmpeg-build/out/BUILD_INFO.txt
+            ffmpeg-build/out/SOURCE_SHA256.txt
+          if-no-files-found: error
+
+      - name: Upload FFmpeg source tarball (once, from arm64 job)
+        if: matrix.arch == 'arm64'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ffmpeg-lgpl-source
+          path: |
+            ffmpeg-build/ffmpeg-*.tar.xz
+            ffmpeg-build/ffmpeg-*.tar.xz.asc
+            ffmpeg-build/out/SOURCE_SHA256.txt
+          if-no-files-found: error
+
+  fetch-windows-lgpl:
+    runs-on: windows-latest
+    permissions:
+      contents: read
+
+    steps:
+      - name: Download BtbN FFmpeg 8.1 LGPL static build (win64)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Force -Path "win-ffmpeg" | Out-Null
+          $url = "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n8.1-latest-win64-lgpl-8.1.zip"
+          Invoke-WebRequest -Uri $url -OutFile "win-ffmpeg\ffmpeg-lgpl.zip"
+          Expand-Archive -Path "win-ffmpeg\ffmpeg-lgpl.zip" -DestinationPath "win-ffmpeg\extracted" -Force
+          $exe = Get-ChildItem -Path "win-ffmpeg\extracted" -Recurse -Filter "ffmpeg.exe" | Select-Object -First 1
+          if (-not $exe) { throw "ffmpeg.exe not found in archive" }
+          Copy-Item $exe.FullName "win-ffmpeg\ffmpeg.exe" -Force
+
+      - name: Verify LGPL-2.1 license, PE x64 header, encoders, and smoke test
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $exe = ".\win-ffmpeg\ffmpeg.exe"
+
+          # PE x64 check
+          $bytes = [System.IO.File]::ReadAllBytes((Resolve-Path $exe))
+          $peOffset = [System.BitConverter]::ToInt32($bytes, 0x3C)
+          $machine = [System.BitConverter]::ToUInt16($bytes, $peOffset + 4)
+          if ($machine -ne 0x8664) { throw ("Expected x64 PE machine 0x8664, got 0x{0:X4}" -f $machine) }
+
+          # License check
+          $lic = & $exe -hide_banner -L 2>&1 | Out-String
+          Write-Host $lic
+          if ($lic -notmatch "Lesser General Public License" -or $lic -notmatch "version 2\.1") {
+            throw "Expected LGPL 2.1 license"
+          }
+          if ($lic -match "version 3") {
+            throw "Unexpected version 3 license"
+          }
+
+          # Encoder check
+          $enc = & $exe -hide_banner -encoders 2>&1 | Out-String
+          if ($enc -notmatch "libopenh264|h264_mf") {
+            throw "Expected libopenh264 or h264_mf encoder in Windows LGPL build"
+          }
+
+          # Smoke test
+          $tmp = Join-Path $env:TEMP "dateback-ffmpeg-smoke"
+          New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+          & $exe -nostdin -y -f lavfi -i testsrc=duration=1:size=320x240:rate=15 -c:v libopenh264 "$tmp\in.mp4"
+          if ($LASTEXITCODE -ne 0) { throw "Smoke test encode failed" }
+          & $exe -nostdin -y -i "$tmp\in.mp4" -map 0 -map_metadata 0 -c copy -metadata creation_time=2024-01-02T03:04:05.000000Z "$tmp\out.mp4"
+          if ($LASTEXITCODE -ne 0) { throw "Smoke test remux failed" }
+
+          $ver = (& $exe -version 2>&1 | Select-Object -First 3) -join "`n"
+          $hash = (Get-FileHash -Path $exe -Algorithm SHA256).Hash
+          @"
+          Binary: win-x64/ffmpeg.exe
+          Source: BtbN/FFmpeg-Builds (ffmpeg-n8.1-latest-win64-lgpl-8.1.zip)
+          License: LGPL-2.1-or-later
+          $ver
+          SHA256: $hash
+          "@ | Set-Content -Path "win-ffmpeg\BUILD_INFO.txt" -Encoding UTF8
+          Get-Content "win-ffmpeg\BUILD_INFO.txt"
+
+      - name: Upload Windows LGPL FFmpeg artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ffmpeg-lgpl-win-x64
+          path: |
+            win-ffmpeg/ffmpeg.exe
+            win-ffmpeg/BUILD_INFO.txt
+          if-no-files-found: error

@@ -51,6 +51,9 @@ def main():
     
     args = parser.parse_args()
     
+    if args.limit is not None and args.limit < 1:
+        parser.error("--limit must be >= 1")
+
     if args.auto_upload and not args.destination_dir:
         parser.error("--destination-dir is required with --auto-upload")
 
@@ -62,7 +65,7 @@ def main():
         try:
             print(f"Loading failed entries from report...", flush=True)
             
-            with open(args.retry_report, 'r') as f:
+            with open(args.retry_report, 'r', encoding='utf-8') as f:
                 report = json.load(f)
             
             # Find entries with Error status
@@ -94,9 +97,17 @@ def main():
             print(f"Retry complete!")
             sys.exit(0)
             
+        except processor.RuntimeDiskFullError as e:
+            json_output("error", {
+                "errorType": "DISK_FULL",
+                "message": processor.redact_sensitive_text_for_human_report(str(e)),
+                "details": getattr(e, "details", {}) or {}
+            })
+            sys.exit(1)
         except Exception as e:
-            print(f"Error during retry: {e}", file=sys.stderr)
-            json_output("error", {"message": str(e)})
+            safe_msg = processor.redact_sensitive_text_for_human_report(str(e))
+            print(f"Error during retry: {safe_msg}", file=sys.stderr)
+            json_output("error", {"message": safe_msg})
             sys.exit(1)
     
     if not args.zip:
@@ -132,15 +143,16 @@ def main():
     except processor.RuntimeDiskFullError as e:
         json_output("error", {
             "errorType": "DISK_FULL",
-            "message": str(e),
+            "message": processor.redact_sensitive_text_for_human_report(str(e)),
             "details": getattr(e, "details", {}) or {}
         })
         sys.exit(1)
     except BaseException as e:
         if isinstance(e, (SystemExit, KeyboardInterrupt)):
             raise
-        print(f"Error: {e}", file=sys.stderr)
-        json_output("error", {"message": str(e)})
+        safe_msg = processor.redact_sensitive_text_for_human_report(str(e))
+        print(f"Error: {safe_msg}", file=sys.stderr)
+        json_output("error", {"message": safe_msg})
         sys.exit(1)
 
 if __name__ == "__main__":

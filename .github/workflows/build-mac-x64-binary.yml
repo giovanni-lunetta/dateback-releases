@@ -1,0 +1,55 @@
+name: Build macOS x64 Binary
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15-intel
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Set up Python 3.10 (x64)
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.10"
+          architecture: "x64"
+
+      - name: Install dependencies
+        run: |
+          python3 -m pip install --upgrade pip
+          python3 -m pip install -r python/requirements.txt
+
+      - name: Build memory-organizer (macOS x64)
+        run: python3 -m PyInstaller memory-organizer-x64.spec --noconfirm
+
+      - name: Verify binary architecture and checksum
+        run: |
+          set -euo pipefail
+          BIN="./dist/memory-organizer"
+          test -x "$BIN"
+          "$BIN" --help >/dev/null
+          echo "Binary executed successfully (--help exit code 0)"
+
+          ARCHS=$(lipo -archs "$BIN")
+          echo "Mach-O archs: $ARCHS"
+          if [ "$ARCHS" != "x86_64" ]; then
+            echo "Expected x86_64 binary, got: $ARCHS" >&2
+            exit 1
+          fi
+
+          shasum -a 256 "$BIN"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: memory-organizer-mac-x64
+          path: dist/memory-organizer
+          if-no-files-found: error

@@ -1,5 +1,6 @@
 import json
 import os
+import posixpath
 import sys
 import shutil
 import zipfile
@@ -8,7 +9,7 @@ import requests
 from requests.adapters import HTTPAdapter
 import secrets  # For secure random temp file names
 from datetime import datetime, timezone, timedelta
-from PIL import Image
+from PIL import Image, ImageOps
 import piexif
 import mimetypes
 import time
@@ -24,7 +25,13 @@ import tempfile
 from urllib.parse import urlparse, parse_qs, urlunparse
 from email.utils import parsedate_to_datetime
 from collections import deque
-from batch_resume_logic import compute_last_completed_batch, resolve_resume_batch_state, scan_existing_batch_root, scan_existing_batch_roots
+from batch_resume_logic import (
+    compute_last_completed_batch,
+    parse_batch_folder_number,
+    resolve_resume_batch_state,
+    scan_existing_batch_root,
+    scan_existing_batch_roots,
+)
 from zip_safety import (
     canonical_dir, safe_join, safe_delete, zipinfo_is_symlink,
     select_memories_history_json_member, read_memories_history_json,
@@ -88,6 +95,7 @@ AUTO_STAGING_DIR = None
 AUTO_MAX_UPLOAD_RETRIES = 20
 UPLOAD_LEDGER_FILE = '.upload_ledger.jsonl'
 RESUME_SIGNAL_FILENAME = '.dateback_resume_signal'
+STOP_REQUEST_FILENAME = '.dateback_stop_request'
 STAGED_ID_FULL_HASH_MAX_BYTES = 50 * 1024 * 1024
 STAGED_ID_PARTIAL_BYTES = 1024 * 1024
 ZIP_SMALL_FILE_THRESHOLD = 20 * 1024 * 1024
@@ -226,6 +234,40 @@ def cleanup_and_exit(signum, frame):
     # 4. Clean up temp directory
     # 5. Exit cleanly
 
+
+def get_stop_request_file(base_dir=None):
+    """Path to the cross-platform graceful stop signal file."""
+    parent = base_dir if base_dir else os.path.dirname(OUTPUT_DIR)
+    return os.path.join(parent, STOP_REQUEST_FILENAME)
+
+
+def clear_stale_stop_request_file(base_dir=None):
+    """Delete any stale graceful stop request file left by a prior run."""
+    stop_path = get_stop_request_file(base_dir=base_dir)
+    if os.path.exists(stop_path):
+        try:
+            os.remove(stop_path)
+        except OSError:
+            pass
+
+
+def check_stop_request_file(base_dir=None):
+    """Poll for `.dateback_stop_request` and treat it identically to SIGTERM."""
+    if PAUSE_REQUESTED.is_set():
+        return True
+    try:
+        stop_path = get_stop_request_file(base_dir=base_dir)
+        if os.path.exists(stop_path):
+            PAUSE_REQUESTED.set()
+            try:
+                os.remove(stop_path)
+            except OSError:
+                pass
+            return True
+    except OSError:
+        pass
+    return False
+
 # Register signal handlers
 signal.signal(signal.SIGTERM, cleanup_and_exit)
 signal.signal(signal.SIGINT, cleanup_and_exit)
@@ -241,18 +283,24 @@ def hostname_matches_suffix(hostname, suffix):
 def is_allowed_download_url(url, allowed_suffixes=None):
     """
     Security: Validate download URL to prevent SSRF and malicious downloads.
-    Only allows HTTPS downloads from verified Snapchat CDNs.
+    Only allows HTTPS downloads on default port 443 (no userinfo) from verified Snapchat CDNs.
     
     Returns: True if URL is safe to download, False otherwise
     """
-    from urllib.parse import urlparse
-    
+    if not isinstance(url, str) or not url.strip():
+        return False
     try:
         parsed = urlparse(url)
         hostname = (parsed.hostname or "").lower()
         
         # Must be HTTPS only
         if parsed.scheme != "https":
+            return False
+        # Reject userinfo (user:pass@host)
+        if parsed.username is not None or parsed.password is not None:
+            return False
+        # Reject non-443 ports
+        if parsed.port not in (None, 443):
             return False
         
         suffixes = ALLOWED_HOST_SUFFIXES if allowed_suffixes is None else allowed_suffixes
@@ -279,7 +327,7 @@ def validate_download_redirect_chain(response):
     chain = [r.url for r in getattr(response, "history", [])] + [response.url]
     for url in chain:
         if not is_allowed_download_url(url, REDIRECT_ALLOWED_HOST_SUFFIXES):
-            raise ValueError(f"Blocked redirect target: {url}")
+            raise ValueError(f"Blocked redirect target: {redact_url_for_log(url)}")
 
 def short_display_path(path_value):
     """Shorten absolute paths for UI-facing events/log lines."""
@@ -367,23 +415,15 @@ def stream_zip_member_to_temp(zip_file, member_name, zip_lock=None, mem_id=None,
                 if declared_size < 0 or declared_size > MAX_NESTED_ZIP_ENTRY_BYTES:
                     raise ValueError(f"ZIP member exceeds allowed size: {member_name}")
 
-                if declared_size <= ZIP_SMALL_FILE_THRESHOLD:
-                    with zip_file.open(member_name) as src:
-                        data = src.read()
-                    total = len(data)
-                    if total > MAX_NESTED_ZIP_ENTRY_BYTES:
-                        raise ValueError(f"ZIP member exceeds allowed extracted size: {member_name}")
-                    dst.write(data)
-                else:
-                    with zip_file.open(member_name) as src:
-                        while True:
-                            chunk = src.read(1024 * 1024)
-                            if not chunk:
-                                break
-                            total += len(chunk)
-                            if total > MAX_NESTED_ZIP_ENTRY_BYTES:
-                                raise ValueError(f"ZIP member exceeds allowed extracted size: {member_name}")
-                            dst.write(chunk)
+                with zip_file.open(member_name) as src:
+                    while True:
+                        chunk = src.read(1024 * 1024)
+                        if not chunk:
+                            break
+                        total += len(chunk)
+                        if total > MAX_NESTED_ZIP_ENTRY_BYTES:
+                            raise ValueError(f"ZIP member exceeds allowed extracted size: {member_name}")
+                        dst.write(chunk)
             finally:
                 read_sec = time.perf_counter() - read_start
                 if lock_acquired:
@@ -583,8 +623,15 @@ class FolderDestinationAdapter(DestinationAdapter):
 
         # Keep source file intact until caller verifies destination.
         # This preserves crash safety for both copy and move modes.
-        shutil.copy2(local_path, temp_dest)
-        os.replace(temp_dest, dest_path)
+        try:
+            shutil.copy2(local_path, temp_dest)
+            os.replace(temp_dest, dest_path)
+        finally:
+            if os.path.exists(temp_dest):
+                try:
+                    os.remove(temp_dest)
+                except OSError:
+                    pass
 
         self._expected_sizes[dest_path] = src_size
         return dest_path
@@ -613,7 +660,7 @@ class UploadLedger:
         self._done_by_staged_id = {}
         os.makedirs(os.path.dirname(self.ledger_path), exist_ok=True)
         if not os.path.exists(self.ledger_path):
-            open(self.ledger_path, 'a').close()
+            open(self.ledger_path, 'a', encoding='utf-8').close()
         self._load_existing()
 
     def _load_existing(self):
@@ -660,7 +707,9 @@ class UploadLedger:
             self._index_record(record)
 
     def get_done_record_for_staged_path(self, staged_path):
-        return self._done_by_staged_path.get(os.path.abspath(staged_path))
+        with self._lock:
+            record = self._done_by_staged_path.get(os.path.abspath(staged_path))
+            return dict(record) if record else None
 
     def get_done_destinations_by_staged_path(self):
         with self._lock:
@@ -674,7 +723,8 @@ class UploadLedger:
         if not staged_id:
             return None
         staged_base = os.path.basename(staged_path) if staged_path else None
-        candidates = self._done_by_staged_id.get(staged_id, [])
+        with self._lock:
+            candidates = list(self._done_by_staged_id.get(staged_id, []))
         for record in reversed(candidates):
             if staged_base:
                 prior_staged = record.get("staged_path")
@@ -704,6 +754,7 @@ class AutoUploadManager:
         self.cache_low_bytes = int(cache_low_gb * 1024**3)
         self.max_upload_retries = max(1, int(max_upload_retries))
         self.uploaded_count = 0
+        self.uploaded_bytes = 0
         self.error_count = 0
         self.upload_attempts = 0
         self.confirmed_count = 0
@@ -712,6 +763,7 @@ class AutoUploadManager:
         self._queue = queue.Queue()
         self._pending = set()
         self._tracked_files = set()
+        self._tracked_sizes = {}
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
         self._thread = None
@@ -728,13 +780,16 @@ class AutoUploadManager:
         files = [path for path in list_files_recursive(self.staging_dir) if is_staged_media_file(path)]
         with self._lock:
             self._tracked_files = set(files)
+            self._tracked_sizes = {}
             self._staged_count = len(files)
             self._staging_bytes = 0
             for p in files:
                 try:
-                    self._staging_bytes += os.path.getsize(p)
+                    sz = os.path.getsize(p)
                 except OSError:
-                    pass
+                    sz = 0
+                self._tracked_sizes[p] = sz
+                self._staging_bytes += sz
 
     def start(self):
         if self._thread and self._thread.is_alive():
@@ -742,11 +797,11 @@ class AutoUploadManager:
         self._thread = threading.Thread(target=self._run, name="auto-uploader", daemon=True)
         self._thread.start()
 
-    def stop(self, wait=True):
+    def stop(self, wait=True, timeout=None):
         self._stop_event.set()
         self._queue.put(None)
         if wait and self._thread:
-            self._thread.join()
+            self._thread.join(timeout=timeout)
 
     def pending_count(self):
         with self._lock:
@@ -776,6 +831,7 @@ class AutoUploadManager:
                 return
             if staged_path not in self._tracked_files:
                 self._tracked_files.add(staged_path)
+                self._tracked_sizes[staged_path] = size_bytes
                 self._staged_count += 1
                 self._staging_bytes += size_bytes
             self._pending.add(staged_path)
@@ -788,9 +844,12 @@ class AutoUploadManager:
         with self._lock:
             if staged_path in self._tracked_files:
                 self._tracked_files.remove(staged_path)
+                tracked_size = self._tracked_sizes.pop(staged_path, None)
                 self._staged_count = max(0, self._staged_count - 1)
                 size_to_subtract = 0
-                if isinstance(known_size, int) and known_size >= 0:
+                if isinstance(tracked_size, int) and tracked_size >= 0:
+                    size_to_subtract = tracked_size
+                elif isinstance(known_size, int) and known_size >= 0:
                     size_to_subtract = known_size
                 else:
                     try:
@@ -829,13 +888,19 @@ class AutoUploadManager:
         return recovered
 
     def _safe_delete_staged_file(self, staged_path, known_size=None):
-        if safe_delete(staged_path, self.staging_dir):
+        inside_staging = is_path_inside(staged_path, self.staging_dir)
+        if inside_staging and safe_delete(staged_path, self.staging_dir):
             return True
         self.error_count += 1
+        err_msg = (
+            "Refused unsafe staged-file delete outside staging root"
+            if not inside_staging
+            else "Failed to delete staged file after upload"
+        )
         self.emit(
             "upload_error",
             last_file=os.path.basename(staged_path),
-            error="Refused unsafe staged-file delete outside staging root",
+            error=err_msg,
             attempt=0
         )
         self._untrack_file(staged_path, known_size=known_size)
@@ -881,7 +946,8 @@ class AutoUploadManager:
 
     def wait_for_drain(self):
         while True:
-            if self.has_fatal():
+            check_stop_request_file()
+            if self.has_fatal() or PAUSE_REQUESTED.is_set() or ABORT_PROCESSING.is_set():
                 break
             if self.pending_count() == 0 and self._queue.empty():
                 break
@@ -937,6 +1003,7 @@ class AutoUploadManager:
                 continue
 
             if not os.path.exists(staged_path):
+                self._untrack_file(staged_path)
                 self._remove_pending(staged_path)
                 continue
 
@@ -955,6 +1022,7 @@ class AutoUploadManager:
             except Exception as e:
                 self.error_count += 1
                 self.emit("upload_error", last_file=os.path.basename(staged_path), error=str(e), attempt=0)
+                self._untrack_file(staged_path, known_size=size_bytes)
                 self._remove_pending(staged_path)
                 continue
 
@@ -964,10 +1032,11 @@ class AutoUploadManager:
                 self.confirmed_count += 1
                 deleted = self._safe_delete_staged_file(staged_path, known_size=size_bytes)
                 if deleted:
+                    self._remove_pending(staged_path)
                     self._untrack_file(staged_path, known_size=size_bytes)
                     self.uploaded_count += 1
+                    self.uploaded_bytes += size_bytes
                     self._emit_progress(last_file=os.path.basename(staged_path))
-                    self._remove_pending(staged_path)
                 continue
 
             attempt = 0
@@ -995,7 +1064,9 @@ class AutoUploadManager:
                         deleted = self._safe_delete_staged_file(staged_path, known_size=size_bytes)
 
                     if deleted:
+                        self._remove_pending(staged_path)
                         self.uploaded_count += 1
+                        self.uploaded_bytes += size_bytes
                         self._untrack_file(staged_path, known_size=size_bytes)
                         self._emit_progress(last_file=os.path.basename(staged_path))
                         uploaded = True
@@ -1060,7 +1131,7 @@ class AutoUploadManager:
                         )
                         break
                     sleep_sec = min(60, 2 ** (attempt - 1))
-                    time.sleep(sleep_sec)
+                    self._stop_event.wait(sleep_sec)
 
             self._remove_pending(staged_path)
 
@@ -1094,7 +1165,7 @@ def release_reserved_output_path(path):
         reserved_output_paths.discard(path)
 
 
-def remember_processed_output_path(path):
+def remember_processed_output_path(path, source_size=None):
     """Track newly created output names so later batches do not reuse them."""
     if not path:
         return
@@ -1102,8 +1173,11 @@ def remember_processed_output_path(path):
         size = os.path.getsize(path)
     except (OSError, IOError):
         return
+    base = os.path.basename(path)
     with filename_lock:
-        processed_index[os.path.basename(path)] = size
+        processed_index[base] = size
+        if isinstance(source_size, int) and source_size >= 0:
+            processed_source_sizes[base] = source_size
 
 
 def temp_output_path_with_extension(final_output):
@@ -1141,20 +1215,37 @@ def recovered_datetime(ts_epoch):
     return datetime.fromtimestamp(ts_epoch, tz=timezone.utc)
 
 
+_EXIF_OFFSET_TIME_TAG = getattr(piexif.ExifIFD, "OffsetTime", 36880)
+_EXIF_OFFSET_TIME_ORIGINAL_TAG = getattr(piexif.ExifIFD, "OffsetTimeOriginal", 36881)
+_EXIF_OFFSET_TIME_DIGITIZED_TAG = getattr(piexif.ExifIFD, "OffsetTimeDigitized", 36882)
+
+
+def _subprocess_error_is_disk_full(err):
+    if is_disk_full_error(err):
+        return True
+    stderr = getattr(err, "stderr", None)
+    if isinstance(stderr, bytes):
+        stderr_text = stderr.decode("utf-8", errors="replace")
+    else:
+        stderr_text = str(stderr or "")
+    return "No space left on device" in stderr_text
+
+
 def write_jpeg_exif_date(path, ts_epoch):
     """Best-effort: stamp DateTimeOriginal/DateTimeDigitized/DateTime into a
     JPEG's EXIF so photo apps (which sort by EXIF capture date, not filesystem
-    dates) show memories on their real date. Patches the EXIF segment in
-    place -- no pixel decode/recompress, so no quality loss and negligible
-    cost even across large batches. Never raises: metadata is best-effort and
-    must not block saving the memory itself.
+    dates) show memories on their real date. Writes atomically via a temp file
+    and os.replace() so a crash or full disk never corrupts the saved photo.
+    Propagates ENOSPC (disk full) errors; swallows non-fatal metadata errors.
     """
-    if not ts_epoch:
+    if ts_epoch is None:
         return
     if not path.lower().endswith((".jpg", ".jpeg")):
         return
 
     exif_date = recovered_datetime(ts_epoch).strftime("%Y:%m:%d %H:%M:%S").encode("ascii")
+    utc_offset = b"+00:00"
+    temp_output = temp_output_path_with_extension(path)
 
     try:
         try:
@@ -1162,31 +1253,62 @@ def write_jpeg_exif_date(path, ts_epoch):
         except Exception:
             exif_dict = {"0th": {}, "Exif": {}, "GPS": {}, "1st": {}, "thumbnail": None}
         exif_dict.setdefault("0th", {})[piexif.ImageIFD.DateTime] = exif_date
-        exif_dict.setdefault("Exif", {})[piexif.ExifIFD.DateTimeOriginal] = exif_date
-        exif_dict["Exif"][piexif.ExifIFD.DateTimeDigitized] = exif_date
-        piexif.insert(piexif.dump(exif_dict), path)
-    except Exception:
-        pass
+        exif_ifd = exif_dict.setdefault("Exif", {})
+        exif_ifd[piexif.ExifIFD.DateTimeOriginal] = exif_date
+        exif_ifd[piexif.ExifIFD.DateTimeDigitized] = exif_date
+        exif_ifd[_EXIF_OFFSET_TIME_TAG] = utc_offset
+        exif_ifd[_EXIF_OFFSET_TIME_ORIGINAL_TAG] = utc_offset
+        exif_ifd[_EXIF_OFFSET_TIME_DIGITIZED_TAG] = utc_offset
+        try:
+            exif_bytes = piexif.dump(exif_dict)
+        except Exception:
+            minimal_exif = {
+                "0th": {piexif.ImageIFD.DateTime: exif_date},
+                "Exif": {
+                    piexif.ExifIFD.DateTimeOriginal: exif_date,
+                    piexif.ExifIFD.DateTimeDigitized: exif_date,
+                    _EXIF_OFFSET_TIME_TAG: utc_offset,
+                    _EXIF_OFFSET_TIME_ORIGINAL_TAG: utc_offset,
+                    _EXIF_OFFSET_TIME_DIGITIZED_TAG: utc_offset,
+                },
+                "GPS": {},
+                "1st": {},
+                "thumbnail": None,
+            }
+            exif_bytes = piexif.dump(minimal_exif)
+        piexif.insert(exif_bytes, path, temp_output)
+        os.replace(temp_output, path)
+    except Exception as e:
+        if is_disk_full_error(e):
+            raise
+    finally:
+        if os.path.exists(temp_output):
+            try:
+                os.remove(temp_output)
+            except OSError:
+                pass
 
 
 def stamp_video_creation_time(path, ts_epoch):
-    """Best-effort: remux an MP4's container metadata so its creation_time
+    """Best-effort: remux a video's container metadata so its creation_time
     matches the recovered memory date -- photo apps read this (not filesystem
     dates) to sort/order videos, same as EXIF for images. Uses '-c copy' so
     this is a lossless stream copy (no re-encode), just a container rewrite.
-    Never raises: metadata is best-effort and must not block saving the
-    memory itself; on any failure the original file is left untouched.
+    Propagates ENOSPC (disk full) errors; on other failures the original file
+    is left untouched.
     """
-    if not ts_epoch:
+    if ts_epoch is None:
         return
-    if not path.lower().endswith(".mp4"):
+    if not path.lower().endswith((".mp4", ".mov", ".m4v")):
         return
 
     creation_time = recovered_datetime(ts_epoch).strftime("%Y-%m-%dT%H:%M:%S.000000Z")
     temp_output = temp_output_path_with_extension(path)
     cmd = [
-        FFMPEG_PATH, '-y',
+        FFMPEG_PATH, '-nostdin', '-y',
         '-i', path,
+        '-map', '0',
+        '-map_metadata', '0',
         '-c', 'copy',
         '-metadata', f'creation_time={creation_time}',
         temp_output
@@ -1194,14 +1316,146 @@ def stamp_video_creation_time(path, ts_epoch):
     try:
         subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=FFMPEG_TIMEOUT_SECONDS)
         os.replace(temp_output, path)
-    except Exception:
-        pass
+    except subprocess.CalledProcessError as e:
+        if _subprocess_error_is_disk_full(e):
+            raise OSError(errno.ENOSPC, "No space left on device") from e
+    except Exception as e:
+        if is_disk_full_error(e):
+            raise
     finally:
         if os.path.exists(temp_output):
             try:
                 os.remove(temp_output)
             except OSError:
                 pass
+
+
+_VIDEO_ENCODER_CACHE = {}
+_VIDEO_ENCODER_CACHE_LOCK = threading.Lock()
+
+
+def resolve_video_overlay_encoder_args(ffmpeg_path=None):
+    """Select the best available H.264 video encoder for overlay compositing.
+
+    Supports both GPL builds (libx264) and LGPL-only builds (h264_videotoolbox
+    on macOS, libopenh264 / h264_mf on Windows), falling back to FFmpeg's
+    default encoder when none of the preferred H.264 encoders are present.
+    """
+    binary = ffmpeg_path or FFMPEG_PATH
+    with _VIDEO_ENCODER_CACHE_LOCK:
+        if binary in _VIDEO_ENCODER_CACHE:
+            return list(_VIDEO_ENCODER_CACHE[binary])
+
+    args = []
+    try:
+        output = subprocess.check_output(
+            [binary, '-nostdin', '-hide_banner', '-encoders'],
+            stderr=subprocess.DEVNULL,
+            timeout=15,
+            text=True,
+            encoding='utf-8',
+            errors='replace',
+        )
+        encoders = set(re.findall(r'^\s*V\S*\s+([a-zA-Z0-9_]+)\b', output, re.MULTILINE))
+        if 'libx264' in encoders:
+            args = ['-c:v', 'libx264', '-pix_fmt', 'yuv420p']
+        elif 'h264_videotoolbox' in encoders:
+            args = ['-c:v', 'h264_videotoolbox', '-b:v', '6M', '-pix_fmt', 'yuv420p']
+        elif 'libopenh264' in encoders:
+            args = ['-c:v', 'libopenh264', '-pix_fmt', 'yuv420p']
+        elif 'h264_mf' in encoders:
+            args = ['-c:v', 'h264_mf', '-b:v', '6M', '-pix_fmt', 'yuv420p']
+    except Exception:
+        args = []
+
+    with _VIDEO_ENCODER_CACHE_LOCK:
+        _VIDEO_ENCODER_CACHE[binary] = tuple(args)
+    return list(args)
+
+
+def run_video_overlay_ffmpeg(main_path, normalized_overlay, temp_output, ts_epoch=None):
+    """Composite a static overlay image onto a video with LGPL-compatible H.264 fallback."""
+    encoder_args = resolve_video_overlay_encoder_args(FFMPEG_PATH)
+    base_cmd = [
+        FFMPEG_PATH, '-nostdin', '-y',
+        '-i', main_path,
+        '-loop', '1',
+        '-i', normalized_overlay,
+        '-filter_complex', '[1:v][0:v]scale2ref[ov][base];[base][ov]overlay=0:0:shortest=1',
+    ]
+    tail_args = ['-c:a', 'copy', '-shortest']
+    if ts_epoch is not None:
+        creation_time = recovered_datetime(ts_epoch).strftime("%Y-%m-%dT%H:%M:%S.000000Z")
+        tail_args += ['-metadata', f'creation_time={creation_time}']
+
+    cmd = base_cmd + encoder_args + tail_args + [temp_output]
+    try:
+        subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=FFMPEG_TIMEOUT_SECONDS)
+    except subprocess.CalledProcessError as e:
+        if _subprocess_error_is_disk_full(e) or not encoder_args:
+            raise
+        # Hardware encoders (e.g. h264_videotoolbox / h264_mf) can fail in headless VMs;
+        # retry once using FFmpeg's default software encoder.
+        if os.path.exists(temp_output):
+            try:
+                os.remove(temp_output)
+            except OSError:
+                pass
+        fallback_cmd = base_cmd + tail_args + [temp_output]
+        subprocess.run(fallback_cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=FFMPEG_TIMEOUT_SECONDS)
+
+
+def finalize_output_timestamps(path, ts_epoch, is_video=None, video_metadata_already_set=False):
+    """Stamp embedded metadata FIRST, then set filesystem mtime/atime LAST."""
+    if ts_epoch is None:
+        return
+    if is_video is None:
+        is_video = path.lower().endswith((".mp4", ".mov", ".m4v"))
+    if is_video:
+        if not video_metadata_already_set:
+            stamp_video_creation_time(path, ts_epoch)
+    else:
+        write_jpeg_exif_date(path, ts_epoch)
+    try:
+        os.utime(path, (ts_epoch, ts_epoch))
+    except (OSError, IOError):
+        pass
+
+
+def composite_overlay_image(main_path, overlay_path, temp_output):
+    """Composite an overlay onto a main image while honoring EXIF orientation,
+    preserving non-orientation EXIF metadata where feasible, and saving at high quality.
+    """
+    preserved_exif = None
+    try:
+        exif_dict = piexif.load(main_path)
+        if isinstance(exif_dict, dict):
+            exif_dict.get("0th", {}).pop(piexif.ImageIFD.Orientation, None)
+            exif_dict.get("1st", {}).pop(piexif.ImageIFD.Orientation, None)
+            preserved_exif = piexif.dump(exif_dict)
+    except Exception:
+        preserved_exif = None
+
+    with Image.open(main_path) as raw_main:
+        main_img = ImageOps.exif_transpose(raw_main).convert("RGBA")
+        with Image.open(overlay_path) as raw_overlay:
+            overlay_img = ImageOps.exif_transpose(raw_overlay).convert("RGBA")
+            if main_img.size != overlay_img.size:
+                overlay_img = overlay_img.resize(main_img.size, Image.Resampling.LANCZOS)
+            combined = Image.alpha_composite(main_img, overlay_img).convert("RGB")
+            try:
+                save_kwargs = {"quality": 95, "subsampling": 0}
+                if preserved_exif:
+                    try:
+                        combined.save(temp_output, "JPEG", exif=preserved_exif, **save_kwargs)
+                    except Exception:
+                        combined.save(temp_output, "JPEG", **save_kwargs)
+                else:
+                    combined.save(temp_output, "JPEG", **save_kwargs)
+            finally:
+                combined.close()
+                overlay_img.close()
+                main_img.close()
 
 
 def normalize_overlay_image_for_ffmpeg(overlay_path):
@@ -1244,7 +1498,7 @@ def get_with_validated_redirects(session, url, timeout=60, stream=True, max_redi
     redirect_statuses = (301, 302, 303, 307, 308)
     for _ in range(max_redirects + 1):
         if not is_allowed_download_url(current_url, REDIRECT_ALLOWED_HOST_SUFFIXES):
-            raise ValueError(f"Blocked redirect target: {current_url}")
+            raise ValueError(f"Blocked redirect target: {redact_url_for_log(current_url)}")
         response = session.get(
             current_url,
             timeout=timeout,
@@ -1264,7 +1518,7 @@ def get_with_validated_redirects(session, url, timeout=60, stream=True, max_redi
             close_response = getattr(response, "close", None)
             if close_response:
                 close_response()
-            raise ValueError(f"Blocked redirect target: {next_url}")
+            raise ValueError(f"Blocked redirect target: {redact_url_for_log(next_url)}")
         close_response = getattr(response, "close", None)
         if close_response:
             close_response()
@@ -1283,9 +1537,11 @@ def stream_download_to_path(download_url, temp_path, timeout=60):
 
         downloaded_bytes = 0
         content_type = (response.headers.get('Content-Type') or '').lower()
+        content_encoding = (response.headers.get('Content-Encoding') or '').strip().lower()
+        has_content_encoding = bool(content_encoding and content_encoding != 'identity')
         expected_size = None
         content_length = response.headers.get('Content-Length')
-        if content_length:
+        if content_length and not has_content_encoding:
             try:
                 expected_size = int(content_length)
             except (TypeError, ValueError):
@@ -1309,14 +1565,25 @@ def stream_download_to_path(download_url, temp_path, timeout=60):
         return downloaded_bytes
 
 
-def atomic_write_text(path_value, content):
+def atomic_write_text(path_value, content, mode=None):
     """Atomically write text content to a file in the same directory."""
     temp_path = f"{path_value}.tmp.{secrets.token_hex(4)}"
     try:
-        with open(temp_path, 'w', encoding='utf-8') as f:
-            f.write(content)
-            f.flush()
-            os.fsync(f.fileno())
+        if mode is not None:
+            fd = os.open(temp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+            with os.fdopen(fd, 'w', encoding='utf-8') as f:
+                f.write(content)
+                f.flush()
+                os.fsync(f.fileno())
+            try:
+                os.chmod(temp_path, mode)
+            except OSError:
+                pass
+        else:
+            with open(temp_path, 'w', encoding='utf-8') as f:
+                f.write(content)
+                f.flush()
+                os.fsync(f.fileno())
         os.replace(temp_path, path_value)
     finally:
         if os.path.exists(temp_path):
@@ -1324,6 +1591,15 @@ def atomic_write_text(path_value, content):
                 os.remove(temp_path)
             except OSError:
                 pass
+
+
+def write_detailed_reports(report_path, report_entries):
+    """Atomically write detailed_report.json (0o600) and detailed_report_redacted.json."""
+    atomic_write_text(report_path, json.dumps(report_entries, indent=2), mode=0o600)
+    redacted_report = [redact_result_for_shareable_report(item) for item in report_entries]
+    redacted_report_file = os.path.join(os.path.dirname(report_path) or ".", "detailed_report_redacted.json")
+    atomic_write_text(redacted_report_file, json.dumps(redacted_report, indent=2), mode=0o600)
+    return redacted_report_file
 
 
 def get_batch_progress_file():
@@ -1341,7 +1617,7 @@ def load_batch_manifest():
     for path in (get_batch_progress_file(), get_legacy_batch_progress_file()):
         if os.path.exists(path):
             try:
-                with open(path, 'r') as f:
+                with open(path, 'r', encoding='utf-8') as f:
                     return json.load(f)
             except Exception:
                 return None
@@ -1483,11 +1759,7 @@ def parse_snapchat_utc_timestamp(date_str):
 
 def apply_retry_timestamp(path_value, date_str):
     ts_epoch = parse_snapchat_utc_timestamp(date_str)
-    os.utime(path_value, (ts_epoch, ts_epoch))
-    if path_value.lower().endswith((".mp4", ".mov", ".m4v")):
-        stamp_video_creation_time(path_value, ts_epoch)
-    else:
-        write_jpeg_exif_date(path_value, ts_epoch)
+    finalize_output_timestamps(path_value, ts_epoch)
     return ts_epoch
 
 
@@ -1669,6 +1941,38 @@ def compute_zip_set_fingerprint(primary_zip_path):
             parts.append(f"{os.path.basename(p)}|MISSING")
     return ";".join(parts)
 
+def _sensitive_root_paths():
+    home = os.path.expanduser('~')
+    raw_roots = [
+        os.path.abspath('/'),
+        os.path.abspath(home),
+        os.path.abspath(os.path.join(home, 'Documents')),
+        os.path.abspath(os.path.join(home, 'Downloads')),
+        os.path.abspath(os.path.join(home, 'Desktop')),
+        os.path.abspath(os.path.join(home, 'Pictures')),
+        os.path.abspath(os.path.join(home, 'Library')),
+    ]
+    roots = set(raw_roots)
+    for r in raw_roots:
+        try:
+            roots.add(os.path.realpath(r))
+        except OSError:
+            pass
+    return roots
+
+
+def _validate_not_sensitive_root(path_value, reject_msg="Output path cannot be a sensitive root directory"):
+    abs_p = os.path.abspath(path_value)
+    real_p = os.path.realpath(abs_p)
+    sensitive = _sensitive_root_paths()
+    if abs_p in sensitive or real_p in sensitive:
+        raise ValueError(reject_msg)
+    for p in (abs_p, real_p):
+        if p.startswith('/Volumes/') and p.count('/') <= 2:
+            drive_name = os.path.basename(p)
+            raise ValueError(f"Cannot use external drive root. Please create a subfolder (e.g., /Volumes/{drive_name}/DateBack_Output)")
+
+
 def set_config(json_path, downloads_dir, output_dir=None, raw_dl_name=None, output_root=None):
     global JSON_PATH, DOWNLOADS_DIR, OUTPUT_DIR, TEMP_DIR, CORRUPTED_DIR, REPORT_FILE, RAW_DL_NAME, PROCESSING_ROOT
     JSON_PATH = json_path
@@ -1678,25 +1982,10 @@ def set_config(json_path, downloads_dir, output_dir=None, raw_dl_name=None, outp
         if '..' in output_dir:
             raise ValueError("Output path cannot contain '..'")
         # Validate against sensitive roots BEFORE creating any directories
-        pre_abs = os.path.abspath(output_dir)
-        home = os.path.expanduser('~')
-        sensitive = {
-            os.path.abspath('/'),
-            os.path.abspath(home),
-            os.path.abspath(os.path.join(home, 'Documents')),
-            os.path.abspath(os.path.join(home, 'Downloads')),
-            os.path.abspath(os.path.join(home, 'Desktop')),
-            os.path.abspath(os.path.join(home, 'Pictures')),
-            os.path.abspath(os.path.join(home, 'Library')),
-        }
-        if pre_abs in sensitive:
-            raise ValueError("Output path cannot be a sensitive root directory")
-        # Block external drive roots (e.g., /Volumes/USB)
-        if pre_abs.startswith('/Volumes/') and pre_abs.count('/') <= 2:
-            drive_name = os.path.basename(pre_abs)
-            raise ValueError(f"Cannot use external drive root. Please create a subfolder (e.g., /Volumes/{drive_name}/DateBack_Output)")
-        # Validation passed — now create/resolve the directory
+        _validate_not_sensitive_root(output_dir)
+        # Validation passed — now create/resolve the directory and re-check after realpath
         abs_output = canonical_dir(output_dir)
+        _validate_not_sensitive_root(abs_output)
         OUTPUT_DIR = abs_output
 
     if raw_dl_name:
@@ -1717,6 +2006,12 @@ def set_config(json_path, downloads_dir, output_dir=None, raw_dl_name=None, outp
     # Ensure directories exist
     os.makedirs(OUTPUT_DIR, exist_ok=True)
     
+    # Refuse symlinked TEMP_DIR / CORRUPTED_DIR
+    if os.path.lexists(TEMP_DIR) and os.path.islink(TEMP_DIR):
+        raise ValueError(f"Symbolic links are not allowed for temp directory: {TEMP_DIR}")
+    if os.path.lexists(CORRUPTED_DIR) and os.path.islink(CORRUPTED_DIR):
+        raise ValueError(f"Symbolic links are not allowed for corrupted directory: {CORRUPTED_DIR}")
+
     # Clean up temp directory from previous crashes
     if os.path.exists(TEMP_DIR):
         print(f"Cleaning up temp directory from previous run: {TEMP_DIR}", flush=True)
@@ -1752,8 +2047,8 @@ def get_remote_file_size(url, retries=5):
                     print("Warning: Content-Length missing; proceeding without size match.", flush=True)
                     return None
                 return int(size)
-            elif response.status_code == 404:
-                return None # Not found, don't retry
+            elif response.status_code == 404 or (300 <= response.status_code < 400):
+                return None  # Not found or redirect (redirects disabled for HEAD), don't retry
             elif response.status_code in (429, 503):
                 retry_after_wait = parse_retry_after_seconds(response.headers.get('Retry-After'))
                 if retry_after_wait is not None and i < retries - 1:
@@ -1761,7 +2056,7 @@ def get_remote_file_size(url, retries=5):
                     continue
         except Exception as e:
             if i == retries - 1:
-                print(f"Warning: HEAD request failed after {retries} attempts: {e}", flush=True)
+                print(f"Warning: HEAD request failed after {retries} attempts: {redact_sensitive_text_for_human_report(str(e))}", flush=True)
                 return None
         if i < retries - 1:
             time.sleep(wait)
@@ -1797,6 +2092,9 @@ def check_space_and_wait(path, min_gb=None, resume_gb=None):
         resume_gb = RESUME_FREE_GB
         
     while True:
+        check_stop_request_file()
+        if ABORT_PROCESSING.is_set() or PAUSE_REQUESTED.is_set():
+            return
         try:
             total, used, free = shutil.disk_usage(path)
             free_gb = free / (1024**3)
@@ -1818,7 +2116,13 @@ def check_space_and_wait(path, min_gb=None, resume_gb=None):
             
             # Sub-loop to wait for Resume Threshold
             while True:
-                time.sleep(POLL_INTERVAL_SEC)
+                # Sleep in 0.5s increments so pause/abort/stop-file wakes promptly
+                deadline = time.monotonic() + POLL_INTERVAL_SEC
+                while time.monotonic() < deadline:
+                    check_stop_request_file()
+                    if ABORT_PROCESSING.is_set() or PAUSE_REQUESTED.is_set():
+                        return
+                    time.sleep(min(0.5, max(0.0, deadline - time.monotonic())))
                 try:
                     _, _, free_poll = shutil.disk_usage(path)
                     poll_gb = free_poll / (1024**3)
@@ -1868,8 +2172,10 @@ _companion_zip_registry = {}
 # Maps normalized ZIP member path → source ZIP path/label for duplicate detection.
 _zip_member_sources = {}
 zip_match_lock = threading.Lock()
-# Global processed index: filename -> size
+# Global processed index: filename -> final on-disk size
 processed_index = {}
+# Companion map: filename -> raw source size before EXIF/remux post-processing
+processed_source_sizes = {}
 
 def build_file_index(search_dir):
     print("Building local file index...", flush=True)
@@ -1886,7 +2192,7 @@ def build_file_index(search_dir):
                 size = os.path.getsize(path)
                 if size not in file_size_index:
                     file_size_index[size] = []
-                file_size_index[size].append(f)
+                file_size_index[size].append(os.path.relpath(path, search_dir))
             except OSError:
                 pass
     print(f"Index built. Found {sum(len(v) for v in file_size_index.values())} files matching size criteria.", flush=True)
@@ -1935,15 +2241,21 @@ def build_processed_index(output_dir, pre_scanned_index=None):
     print(f"Processed Index built. Found {len(processed_index)} existing files.", flush=True)
 
 
+VIDEO_VERIFY_EXTENSIONS = (".mp4", ".mov", ".m4v")
+IMAGE_VERIFY_EXTENSIONS = (".jpg", ".jpeg", ".png", ".webp", ".heic", ".heif", ".gif")
+
+
 def build_verify_expected_filenames(memories):
     """
     Precompute expected filename stems for Verify mode to avoid repeated date parsing.
-    Returns list aligned with memories; each entry is (timestamp_name, ext) or None.
+    Returns list aligned with memories; each entry is (timestamp_name, exts_tuple) or None.
     """
     expected = [None] * len(memories)
     for i, memory in enumerate(memories):
+        if not isinstance(memory, dict):
+            continue
         date_str = memory.get('Date')
-        if not date_str:
+        if not isinstance(date_str, str) or not date_str:
             continue
         try:
             dt = datetime.strptime(date_str, '%Y-%m-%d %H:%M:%S UTC')
@@ -1951,8 +2263,8 @@ def build_verify_expected_filenames(memories):
         except ValueError:
             continue
         media_type = memory.get('Media Type', 'Image')
-        ext = ".mp4" if media_type == "Video" else ".jpg"
-        expected[i] = (timestamp_name, ext)
+        exts = VIDEO_VERIFY_EXTENSIONS if normalize_media_kind(media_type) == "Video" else IMAGE_VERIFY_EXTENSIONS
+        expected[i] = (timestamp_name, exts)
     return expected
 
 def normalize_media_kind(media_type):
@@ -2057,7 +2369,7 @@ def claim_zip_member_for_blank_download_url(date_str, media_type):
 
 
 def normalized_zip_member_path(member_name):
-    normalized = os.path.normpath(str(member_name or "").replace("\\", "/"))
+    normalized = posixpath.normpath(str(member_name or "").replace("\\", "/"))
     return normalized.replace("\\", "/")
 
 
@@ -2212,7 +2524,12 @@ def maybe_emit_companion_missing_warning(progress_callback, memories, primary_zi
     for memory in memories or []:
         if not isinstance(memory, dict):
             continue
-        download_link = str(memory.get("Download Link") or memory.get("download_url") or "").strip()
+        download_link = str(
+            memory.get("Media Download Url")
+            or memory.get("Download Link")
+            or memory.get("download_url")
+            or ""
+        ).strip()
         if not download_link:
             local_only_rows += 1
 
@@ -2247,35 +2564,13 @@ def process_top_level_overlay_sibling(main_path, overlay_path, output_path, ts_e
     try:
         if is_video:
             normalized_overlay = normalize_overlay_image_for_ffmpeg(overlay_path)
-            cmd = [
-                FFMPEG_PATH, '-y',
-                '-i', main_path,
-                '-loop', '1',
-                '-i', normalized_overlay,
-                '-filter_complex', '[1:v][0:v]scale2ref[ov][base];[base][ov]overlay=0:0:shortest=1',
-                '-c:a', 'copy',
-                '-shortest',
-            ]
-            if ts_epoch:
-                creation_time = recovered_datetime(ts_epoch).strftime("%Y-%m-%dT%H:%M:%S.000000Z")
-                cmd += ['-metadata', f'creation_time={creation_time}']
+            if ts_epoch is not None:
                 video_metadata_already_set = True
-            cmd.append(temp_output)
-            subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=FFMPEG_TIMEOUT_SECONDS)
+            run_video_overlay_ffmpeg(main_path, normalized_overlay, temp_output, ts_epoch=ts_epoch)
             os.replace(temp_output, final_output)
             result_msg = "Success (Video Overlay Merge)"
         else:
-            with Image.open(main_path) as main_img:
-                with Image.open(overlay_path) as overlay_img:
-                    main_img = main_img.convert("RGBA")
-                    overlay_img = overlay_img.convert("RGBA")
-                    if main_img.size != overlay_img.size:
-                        overlay_img = overlay_img.resize(main_img.size, Image.Resampling.LANCZOS)
-                    combined = Image.alpha_composite(main_img, overlay_img)
-                    combined = combined.convert("RGB")
-                    combined.save(temp_output, "JPEG")
-                    combined.close()
-                    del combined
+            composite_overlay_image(main_path, overlay_path, temp_output)
             os.replace(temp_output, final_output)
             result_msg = "Success (Image Overlay Merge)"
     except Exception as e:
@@ -2284,8 +2579,10 @@ def process_top_level_overlay_sibling(main_path, overlay_path, output_path, ts_e
                 os.remove(temp_output)
             except OSError:
                 pass
+        if _subprocess_error_is_disk_full(e):
+            raise OSError(errno.ENOSPC, "No space left on device") from e
         atomic_copy_file(main_path, final_output)
-        result_msg = f"Success (Overlay Merge Failed - Main Saved: {str(e)})"
+        result_msg = f"Success (Overlay Merge Failed - Main Saved: {redact_sensitive_text_for_human_report(str(e))})"
         video_metadata_already_set = False
     finally:
         if normalized_overlay and os.path.exists(normalized_overlay):
@@ -2294,16 +2591,7 @@ def process_top_level_overlay_sibling(main_path, overlay_path, output_path, ts_e
             except OSError:
                 pass
 
-    if ts_epoch:
-        try:
-            os.utime(final_output, (ts_epoch, ts_epoch))
-        except (OSError, IOError):
-            pass
-        if is_video:
-            if not video_metadata_already_set:
-                stamp_video_creation_time(final_output, ts_epoch)
-        else:
-            write_jpeg_exif_date(final_output, ts_epoch)
+    finalize_output_timestamps(final_output, ts_epoch, is_video=is_video, video_metadata_already_set=video_metadata_already_set)
 
     try:
         if os.path.getsize(final_output) <= 0:
@@ -2322,8 +2610,9 @@ def process_top_level_overlay_sibling(main_path, overlay_path, output_path, ts_e
 
 def process_zip(zip_path, output_path, ts_epoch=None):
     zip_name = os.path.basename(zip_path)
-    extract_dir = os.path.join(TEMP_DIR, zip_name + "_extract")
-    os.makedirs(extract_dir, exist_ok=True)
+    os.makedirs(TEMP_DIR, exist_ok=True)
+    safe_prefix = re.sub(r'[^A-Za-z0-9_.-]+', '_', os.path.splitext(zip_name)[0])[:48] or "zip"
+    extract_dir = tempfile.mkdtemp(prefix=f"{safe_prefix}_", suffix="_extract", dir=TEMP_DIR)
     reserved_output = None
 
     try:
@@ -2365,29 +2654,19 @@ def process_zip(zip_path, output_path, ts_epoch=None):
                 normalized_overlay = None
                 try:
                     normalized_overlay = normalize_overlay_image_for_ffmpeg(overlay_file)
-                    cmd = [
-                        FFMPEG_PATH, '-y',
-                        '-i', main_file,
-                        '-loop', '1',
-                        '-i', normalized_overlay,
-                        '-filter_complex', "[1:v][0:v]scale2ref[ov][base];[base][ov]overlay=0:0:shortest=1",
-                        '-c:a', 'copy',
-                        '-shortest',
-                    ]
-                    if ts_epoch:
-                        creation_time = recovered_datetime(ts_epoch).strftime("%Y-%m-%dT%H:%M:%S.000000Z")
-                        cmd += ['-metadata', f'creation_time={creation_time}']
+                    if ts_epoch is not None:
                         video_metadata_already_set = True
-                    cmd.append(temp_output)  # Write to temp first
-                    subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=FFMPEG_TIMEOUT_SECONDS)
+                    run_video_overlay_ffmpeg(main_file, normalized_overlay, temp_output, ts_epoch=ts_epoch)
                     os.replace(temp_output, final_output)
                     result_msg = "Success (Video Merge)"
-                except (subprocess.CalledProcessError, subprocess.TimeoutExpired, FileNotFoundError):
+                except (subprocess.CalledProcessError, subprocess.TimeoutExpired, FileNotFoundError) as e:
                     if os.path.exists(temp_output):
                         try:
                             os.remove(temp_output)
                         except OSError:
                             pass
+                    if _subprocess_error_is_disk_full(e):
+                        raise OSError(errno.ENOSPC, "No space left on device") from e
 
                     # Fallback still uses atomic write
                     atomic_copy_file(main_file, final_output)
@@ -2403,13 +2682,7 @@ def process_zip(zip_path, output_path, ts_epoch=None):
                 atomic_copy_file(main_file, final_output)
                 result_msg = "Success (Video Extract)"
 
-            if ts_epoch:
-                try:
-                    os.utime(final_output, (ts_epoch, ts_epoch))
-                except (OSError, IOError):
-                    pass
-                if not video_metadata_already_set:
-                    stamp_video_creation_time(final_output, ts_epoch)
+            finalize_output_timestamps(final_output, ts_epoch, is_video=True, video_metadata_already_set=video_metadata_already_set)
 
             try:
                 if os.path.getsize(final_output) <= 0:
@@ -2434,18 +2707,7 @@ def process_zip(zip_path, output_path, ts_epoch=None):
             if overlay_file:
                 temp_output = f"{final_output}.tmp.{secrets.token_hex(4)}"
                 try:
-                    with Image.open(main_file) as main_img:
-                        with Image.open(overlay_file) as overlay_img:
-                            main_img = main_img.convert("RGBA")
-                            overlay_img = overlay_img.convert("RGBA")
-                            if main_img.size != overlay_img.size:
-                                overlay_img = overlay_img.resize(main_img.size, Image.Resampling.LANCZOS)
-                            combined = Image.alpha_composite(main_img, overlay_img)
-                            combined = combined.convert("RGB")
-                            combined.save(temp_output, "JPEG")
-                            combined.close()
-                            del combined
-
+                    composite_overlay_image(main_file, overlay_file, temp_output)
                     os.replace(temp_output, final_output)
                     result_msg = "Success (Image Merge)"
                 except Exception as e:
@@ -2454,18 +2716,15 @@ def process_zip(zip_path, output_path, ts_epoch=None):
                             os.remove(temp_output)
                         except OSError:
                             pass
+                    if is_disk_full_error(e):
+                        raise
                     atomic_copy_file(main_file, final_output)
-                    result_msg = f"Success (Image Extract - No Overlay: merge failed: {str(e)})"
+                    result_msg = f"Success (Image Extract - No Overlay: merge failed: {redact_sensitive_text_for_human_report(str(e))})"
             else:
                 atomic_copy_file(main_file, final_output)
                 result_msg = "Success (Image Extract)"
 
-            if ts_epoch:
-                try:
-                    os.utime(final_output, (ts_epoch, ts_epoch))
-                except (OSError, IOError):
-                    pass
-                write_jpeg_exif_date(final_output, ts_epoch)
+            finalize_output_timestamps(final_output, ts_epoch, is_video=False)
 
             try:
                 if os.path.getsize(final_output) <= 0:
@@ -2484,7 +2743,9 @@ def process_zip(zip_path, output_path, ts_epoch=None):
     except zipfile.BadZipFile:
         return {"status": "Error", "reason": "Bad Zip File", "file": zip_name}
     except Exception as e:
-        return {"status": "Error", "reason": str(e), "file": zip_name}
+        if is_disk_full_error(e):
+            raise
+        return {"status": "Error", "reason": redact_sensitive_text_for_human_report(str(e)), "file": zip_name}
     finally:
         release_reserved_output_path(reserved_output)
         shutil.rmtree(extract_dir, ignore_errors=True)
@@ -2492,12 +2753,13 @@ def process_zip(zip_path, output_path, ts_epoch=None):
 
 URL_FOR_REDACTION_RE = re.compile(r'https?://[^\s<>"\']+')
 SECRET_ASSIGNMENT_RE = re.compile(
-    r'(?i)\b(token|sid|signature|sig|secret|password|access_token|refresh_token|api_key|key)=([^\s&;]+)'
+    r'(?i)\b(token|sid|uid|mid|signature|sig|secret|password|access_token|refresh_token|api_key|key|x-amz-[a-z0-9_-]*)=([^\s&;]+)'
 )
+FFMPEG_CMD_RE = re.compile(r"Command\s+\[[^\]]*\]")
 
 
 def redact_url_for_human_report(url):
-    """Remove query strings and fragments from URLs shown in human-readable reports."""
+    """Remove userinfo, query strings, and fragments from URLs shown in logs/reports."""
     if not isinstance(url, str):
         return url
     try:
@@ -2506,16 +2768,47 @@ def redact_url_for_human_report(url):
         return "[redacted]"
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
         return SECRET_ASSIGNMENT_RE.sub(lambda m: f"{m.group(1)}=[redacted]", url)
+    # Strip userinfo (user:pass@) from netloc
+    host = parsed.hostname or ""
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    try:
+        port = parsed.port
+    except ValueError:
+        port = None
+    safe_netloc = f"{host}:{port}" if port is not None else host
+    if not safe_netloc:
+        safe_netloc = "[redacted]"
     query = "[redacted]" if parsed.query else ""
-    return urlunparse((parsed.scheme, parsed.netloc, parsed.path, parsed.params, query, ""))
+    return urlunparse((parsed.scheme, safe_netloc, parsed.path, parsed.params, query, ""))
+
+
+def redact_url_for_log(url):
+    """Redact credentials, query parameters, and fragments from a URL before logging."""
+    return redact_url_for_human_report(url)
+
+
+def _redact_home_paths(text):
+    if not isinstance(text, str):
+        return text
+    home = os.path.expanduser("~")
+    if home and home not in ("/", "~"):
+        text = text.replace(home, "~")
+        real_home = os.path.realpath(home)
+        if real_home and real_home != home and real_home != "/":
+            text = text.replace(real_home, "~")
+    return text
 
 
 def redact_sensitive_text_for_human_report(value):
-    """Redact URL query strings and common secret assignments for support-facing text."""
+    """Redact URLs, userinfo, secret assignments, ffmpeg cmd lists, and home paths."""
     if not isinstance(value, str):
         return value
     redacted = URL_FOR_REDACTION_RE.sub(lambda match: redact_url_for_human_report(match.group(0)), value)
-    return SECRET_ASSIGNMENT_RE.sub(lambda match: f"{match.group(1)}=[redacted]", redacted)
+    redacted = SECRET_ASSIGNMENT_RE.sub(lambda match: f"{match.group(1)}=[redacted]", redacted)
+    redacted = FFMPEG_CMD_RE.sub("Command [redacted]", redacted)
+    redacted = _redact_home_paths(redacted)
+    return redacted
 
 
 SAFE_RETRY_TIMESTAMP_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
@@ -2549,6 +2842,14 @@ def redact_result_for_shareable_report(result):
         redacted["download_url"] = redact_url_for_human_report(redacted.get("download_url"))
     if "reason" in redacted:
         redacted["reason"] = redact_sensitive_text_for_human_report(redacted.get("reason"))
+    if "retry_reason" in redacted:
+        redacted["retry_reason"] = redact_sensitive_text_for_human_report(redacted.get("retry_reason"))
+    if "output_path" in redacted and isinstance(redacted.get("output_path"), str):
+        redacted["output_path"] = os.path.basename(redacted["output_path"])
+    if "_staged_path" in redacted and isinstance(redacted.get("_staged_path"), str):
+        redacted["_staged_path"] = os.path.basename(redacted["_staged_path"])
+    if "file" in redacted and isinstance(redacted.get("file"), str) and (os.sep in redacted["file"] or "/" in redacted["file"]):
+        redacted["file"] = os.path.basename(redacted["file"])
     return redacted
 
 
@@ -2575,12 +2876,11 @@ def save_error_report(mem_id, date_str, url, reason):
         filename = f"ERROR_{mem_id}.txt"
         path = os.path.join(CORRUPTED_DIR, filename)
         
-        with open(path, "w") as f:
+        with open(path, "w", encoding="utf-8") as f:
             f.write(f"Memory ID: {mem_id}\n")
             f.write(f"Date: {date_str}\n")
             f.write(f"Reason: {redact_sensitive_text_for_human_report(reason)}\n")
             f.write(f"URL: {redact_url_for_human_report(url)}\n")
-            f.write("\nNote: You can try opening the URL in a browser to check if it's still accessible.\n")
             
     except Exception as e:
         print(f"Failed to save error report: {e}")
@@ -2590,8 +2890,8 @@ def fast_pass_check(memories, output_dir, progress_callback=None, existing_files
     Fast Pass Pre-Check: Quickly verify if all expected files already exist.
     Returns (all_exist, existing_count, total_count, existing_indices) tuple.
     
-    If all files exist, the caller can skip ZIP extraction entirely.
-    existing_indices is a set of memory indices that already have files.
+    Consumes each existing file at most once so same-second memories cannot
+    all match a single file on disk, and checks all valid extensions per kind.
     """
     if not memories or not os.path.exists(output_dir):
         return False, 0, len(memories) if memories else 0, set()
@@ -2608,36 +2908,61 @@ def fast_pass_check(memories, output_dir, progress_callback=None, existing_files
     if expected_filenames is None:
         expected_filenames = build_verify_expected_filenames(memories)
 
+    # Build a mutable count map of available filenames so each file is consumed once.
+    remaining_counts = {}
+    if isinstance(existing_files, dict):
+        for name, cnt in existing_files.items():
+            if cnt and cnt > 0:
+                remaining_counts[name] = int(cnt)
+    else:
+        for name in existing_files:
+            remaining_counts[name] = remaining_counts.get(name, 0) + 1
+
+    # Pre-index numbered variants (stem -> sorted list of (suffix_int, full_filename))
+    variant_index = {}
+    variant_re = re.compile(r'^(.+)_(\d+)(\.[^.]+)$')
+    for fname in list(remaining_counts.keys()):
+        m = variant_re.match(fname)
+        if m:
+            stem, num_str, ext_part = m.group(1), m.group(2), m.group(3).lower()
+            variant_index.setdefault((stem, ext_part), []).append((int(num_str), fname))
+    for entries in variant_index.values():
+        entries.sort(key=lambda pair: pair[0])
+
     match_start = time.perf_counter()
     
     for i in range(total):
         expected = expected_filenames[i] if i < len(expected_filenames) else None
         if not expected:
             continue
-        timestamp_name, ext = expected
-        expected_filename = f"{timestamp_name}{ext}"
-        
-        # Check if file exists (or any numbered variant like _1, _2, etc.)
-        if expected_filename in existing_files:
+        timestamp_name, exts_or_ext = expected
+        if isinstance(exts_or_ext, str):
+            exts = (exts_or_ext,)
+        else:
+            exts = tuple(exts_or_ext)
+
+        matched_name = None
+        # 1. Try exact timestamp filename across all valid extensions for this media kind
+        for ext in exts:
+            candidate = f"{timestamp_name}{ext}"
+            if remaining_counts.get(candidate, 0) > 0:
+                matched_name = candidate
+                break
+
+        # 2. Try numbered variants (e.g. 2023-10-01_14-30-00_1.jpg) across valid extensions
+        if matched_name is None:
+            for ext in exts:
+                for _, variant_name in variant_index.get((timestamp_name, ext.lower()), ()):
+                    if remaining_counts.get(variant_name, 0) > 0:
+                        matched_name = variant_name
+                        break
+                if matched_name is not None:
+                    break
+
+        if matched_name is not None:
+            remaining_counts[matched_name] -= 1
             existing += 1
             existing_indices.add(i)
-        else:
-            # Check for numbered variants (same timestamp = multiple files)
-            # This handles cases like 2023-10-01_14-30-00_1.jpg
-            for suffix in range(1, 10):  # Check up to _9 variants
-                variant_name = f"{timestamp_name}_{suffix}{ext}"
-                if variant_name in existing_files:
-                    existing += 1
-                    existing_indices.add(i)
-                    break
-        
-        # Progress update every 500 files
-        # DISABLED: Don't send progress during verification as it confuses the UI
-        # if progress_callback and i % 500 == 0:
-        #     try:
-        #         progress_callback((i, total))
-        #     except:
-        #         pass
     
     all_exist = existing >= total
     match_elapsed = time.perf_counter() - match_start
@@ -2652,9 +2977,13 @@ def fast_pass_check(memories, output_dir, progress_callback=None, existing_files
 def process_memory(memory, index, progress_callback=None, zip_file=None, zip_lock=None):
     global expired_link_counter  # Declare global at function top for expired link tracking
     
-    date_str = memory.get('Date')
-    download_url = memory.get('Media Download Url')
+    raw_date = memory.get('Date')
+    date_str = raw_date if isinstance(raw_date, str) else None
+    raw_url = memory.get('Media Download Url')
+    download_url = raw_url.strip() if isinstance(raw_url, str) and raw_url.strip() else None
     media_type = memory.get('Media Type', 'Image')
+    if not isinstance(media_type, str):
+        media_type = 'Image'
     
     # ... (existing setup) ...
     # Unique ID for tracking (using index since JSON list is ordered)
@@ -2670,7 +2999,7 @@ def process_memory(memory, index, progress_callback=None, zip_file=None, zip_loc
         return {"id": mem_id, "status": "Error", "reason": reason, "file": None, "date": date_str, "download_url": download_url, "media_type": media_type}
 
     if not date_str:
-        return {"id": mem_id, "status": "Skipped", "reason": "Missing Metadata", "file": None, "date": date_str, "download_url": download_url, "media_type": media_type}
+        return {"id": mem_id, "status": "Skipped", "reason": "Missing Metadata", "file": None, "date": raw_date, "download_url": download_url, "media_type": media_type}
 
     ts_epoch = None
     try:
@@ -2678,7 +3007,7 @@ def process_memory(memory, index, progress_callback=None, zip_file=None, zip_loc
         timestamp_name = dt.strftime('%Y-%m-%d_%H-%M-%S')
         # Ensure we treat as UTC for epoch calculation
         ts_epoch = dt.replace(tzinfo=timezone.utc).timestamp()
-    except ValueError:
+    except (ValueError, TypeError):
         return {"id": mem_id, "status": "Skipped", "reason": f"Invalid Date: {date_str}", "file": None, "date": date_str, "download_url": download_url, "media_type": media_type}
 
     matches = None
@@ -2692,6 +3021,9 @@ def process_memory(memory, index, progress_callback=None, zip_file=None, zip_loc
             url_name = os.path.basename(download_url.split('?', 1)[0])
             if not matches and url_name:
                 matches = zip_name_index.get(url_name)
+            if matches:
+                with zip_match_lock:
+                    zip_claimed_members.add(matches[0])
         else:
             claimed_member = claim_zip_member_for_blank_download_url(date_str, media_type)
             if claimed_member:
@@ -2721,6 +3053,7 @@ def process_memory(memory, index, progress_callback=None, zip_file=None, zip_loc
         if not is_allowed_download_url(download_url):
             return {"id": mem_id, "status": "Error", "reason": "Blocked: Invalid download URL (not from Snapchat CDN)", "file": None, "date": date_str, "download_url": download_url, "media_type": media_type}
         
+        dl_path = None
         try:
              # Create a folder for downloaded items if not exists
              # CHANGED: Use TEMP_DIR to avoid saving raw files permanently
@@ -2728,7 +3061,7 @@ def process_memory(memory, index, progress_callback=None, zip_file=None, zip_loc
              os.makedirs(raw_dl_dir, exist_ok=True)
              
              mtype = memory.get('Media Type', 'Image')
-             dl_ext = '.mp4' if mtype == 'Video' else '.jpg'
+             dl_ext = '.mp4' if normalize_media_kind(mtype) == 'Video' else '.jpg'
              
              dl_filename = f"{mem_id}_{secrets.token_hex(4)}{dl_ext}"  # Random suffix for security
              dl_path = os.path.join(raw_dl_dir, dl_filename)
@@ -2740,7 +3073,7 @@ def process_memory(memory, index, progress_callback=None, zip_file=None, zip_loc
                          with expired_link_lock:
                              expired_link_counter += 1
                              if expired_link_counter == EXPIRED_LINK_THRESHOLD:
-                                 print(f"\\n❌ LINKS_EXPIRED: {expired_link_counter} consecutive download links have expired.", flush=True)
+                                 print(f"\n❌ LINKS_EXPIRED: {expired_link_counter} consecutive download links have expired.", flush=True)
                                  print("   Your Snapchat export links are no longer valid (typically expire after 7 days).", flush=True)
                                  print("   Please request a new data export from Snapchat.", flush=True)
                              if expired_link_counter >= EXPIRED_LINK_THRESHOLD:
@@ -2758,9 +3091,11 @@ def process_memory(memory, index, progress_callback=None, zip_file=None, zip_loc
                      # SECURITY: Track download size to prevent disk exhaustion
                      downloaded_bytes = 0
                      content_type = (r.headers.get('Content-Type') or '').lower()
+                     content_encoding = (r.headers.get('Content-Encoding') or '').strip().lower()
+                     has_content_encoding = bool(content_encoding and content_encoding != 'identity')
                      expected_size = None
                      content_length = r.headers.get('Content-Length')
-                     if content_length:
+                     if content_length and not has_content_encoding:
                          try:
                              expected_size = int(content_length)
                          except (TypeError, ValueError):
@@ -2786,12 +3121,17 @@ def process_memory(memory, index, progress_callback=None, zip_file=None, zip_loc
              local_filename = dl_filename
              
         except requests.exceptions.HTTPError as e:
-            msg = str(e)
+            if dl_path and os.path.exists(dl_path):
+                try:
+                    os.remove(dl_path)
+                except OSError:
+                    pass
+            msg = redact_sensitive_text_for_human_report(str(e))
             if '403' in msg or 'Forbidden' in msg:
                 with expired_link_lock:
                     expired_link_counter += 1
                     if expired_link_counter == EXPIRED_LINK_THRESHOLD:
-                        print(f"\\n❌ LINKS_EXPIRED: {expired_link_counter} consecutive download links have expired.", flush=True)
+                        print(f"\n❌ LINKS_EXPIRED: {expired_link_counter} consecutive download links have expired.", flush=True)
                         print("   Your Snapchat export links are no longer valid (typically expire after 7 days).", flush=True)
                         print("   Please request a new data export from Snapchat.", flush=True)
                     if expired_link_counter >= EXPIRED_LINK_THRESHOLD:
@@ -2800,7 +3140,12 @@ def process_memory(memory, index, progress_callback=None, zip_file=None, zip_loc
             save_error_report(mem_id, date_str, download_url, msg)
             return {"id": mem_id, "status": "Error", "reason": msg, "file": None, "date": date_str, "download_url": download_url, "media_type": media_type}
         except OSError as e:
-            if e.errno == errno.ENOSPC:
+            if dl_path and os.path.exists(dl_path):
+                try:
+                    os.remove(dl_path)
+                except OSError:
+                    pass
+            if e.errno == errno.ENOSPC or is_disk_full_error(e):
                 emit_runtime_disk_full(
                     progress_callback,
                     path_value=dl_path,
@@ -2808,11 +3153,18 @@ def process_memory(memory, index, progress_callback=None, zip_file=None, zip_loc
                     error=e
                 )
                 return {"id": mem_id, "status": "Error", "reason": "DISK_FULL: No space left on device", "file": None, "date": date_str, "download_url": download_url, "media_type": media_type}
-            save_error_report(mem_id, date_str, download_url, str(e))
-            return {"id": mem_id, "status": "Error", "reason": f"System Error: {str(e)}", "file": None, "date": date_str, "download_url": download_url, "media_type": media_type}
+            safe_err = redact_sensitive_text_for_human_report(str(e))
+            save_error_report(mem_id, date_str, download_url, safe_err)
+            return {"id": mem_id, "status": "Error", "reason": f"System Error: {safe_err}", "file": None, "date": date_str, "download_url": download_url, "media_type": media_type}
         except Exception as e:
-            save_error_report(mem_id, date_str, download_url, str(e))
-            return {"id": mem_id, "status": "Error", "reason": f"Download Failed: {str(e)}", "file": None, "date": date_str, "download_url": download_url, "media_type": media_type}
+            if dl_path and os.path.exists(dl_path):
+                try:
+                    os.remove(dl_path)
+                except OSError:
+                    pass
+            safe_err = redact_sensitive_text_for_human_report(str(e))
+            save_error_report(mem_id, date_str, download_url, safe_err)
+            return {"id": mem_id, "status": "Error", "reason": f"Download Failed: {safe_err}", "file": None, "date": date_str, "download_url": download_url, "media_type": media_type}
 
     # Now we have a local_path (either found or downloaded)
     # Proceed with existing logic...
@@ -2847,25 +3199,36 @@ def process_memory(memory, index, progress_callback=None, zip_file=None, zip_loc
         except KeyError:
             return {"id": mem_id, "status": "Error", "reason": f"ZIP entry not found: {member_name}", "file": None, "date": date_str, "download_url": download_url, "media_type": media_type}
         except Exception as e:
-            return {"id": mem_id, "status": "Error", "reason": f"ZIP stream failed: {e}", "file": None, "date": date_str, "download_url": download_url, "media_type": media_type}
+            if is_disk_full_error(e):
+                emit_runtime_disk_full(
+                    progress_callback,
+                    path_value=TEMP_DIR,
+                    message="DateBack stopped because the working drive ran out of space while extracting a memory.",
+                    error=e
+                )
+                return {"id": mem_id, "status": "Error", "reason": "DISK_FULL: No space left on device", "file": None, "date": date_str, "download_url": download_url, "media_type": media_type}
+            return {"id": mem_id, "status": "Error", "reason": f"ZIP stream failed: {redact_sensitive_text_for_human_report(str(e))}", "file": None, "date": date_str, "download_url": download_url, "media_type": media_type}
 
     # Detect if this is actually a ZIP file by reading magic bytes
     # CRITICAL: Downloaded overlay ZIPs may have .jpg extension based on Media Type
     is_actual_zip = is_zip_file(local_path) or local_filename.lower().endswith('.zip')
 
+    # Allowlist output extension for non-ZIP media
+    if not is_actual_zip and ext.lower() not in STAGED_MEDIA_EXTENSIONS:
+        ext = ".mp4" if normalize_media_kind(media_type) == "Video" else ".jpg"
+
+    local_size = None
     if not is_actual_zip:
         # DUPLICATE CHECK FOR NON-ZIP
         # We know local_path exists and has a size
         local_size = os.path.getsize(local_path)
         
         with filename_lock:
-            # GLOBAL INDEX CHECK (Handles Batches)
+            # GLOBAL INDEX CHECK (Handles Batches; compare against both final and raw source size)
             chk_name = f"{base_name}{ext}"
             if chk_name in processed_index:
-                # Check size if available
-                if processed_index[chk_name] == local_size:
-                    # Cleanup if temp download
-                    if local_path and TEMP_DIR in local_path and os.path.exists(local_path):
+                if processed_index[chk_name] == local_size or processed_source_sizes.get(chk_name) == local_size:
+                    if local_path and is_path_inside(local_path, TEMP_DIR) and os.path.exists(local_path):
                         try: os.remove(local_path) 
                         except (OSError, IOError): pass
                     return {"id": mem_id, "status": "Duplicate", "reason": "Already exists (in batch)", "file": chk_name}
@@ -2873,9 +3236,8 @@ def process_memory(memory, index, progress_callback=None, zip_file=None, zip_loc
             # Fallback: Check current batch folder (for race conditions)
             target_dir = CURRENT_BATCH_DIR if CURRENT_BATCH_DIR else OUTPUT_DIR
             cand = os.path.join(target_dir, chk_name)
-            if os.path.exists(cand) and os.path.getsize(cand) == local_size:
-                # Cleanup if temp download
-                if local_path and TEMP_DIR in local_path and os.path.exists(local_path):
+            if os.path.exists(cand) and (os.path.getsize(cand) == local_size or processed_source_sizes.get(chk_name) == local_size):
+                if local_path and is_path_inside(local_path, TEMP_DIR) and os.path.exists(local_path):
                     try: os.remove(local_path)
                     except (OSError, IOError): pass
                 return {"id": mem_id, "status": "Duplicate", "reason": "Already exists", "file": os.path.basename(cand)}
@@ -2886,7 +3248,7 @@ def process_memory(memory, index, progress_callback=None, zip_file=None, zip_loc
             while True:
                 chk_name_n = f"{base_name}_{c}{ext}"
                 if chk_name_n in processed_index:
-                    if processed_index[chk_name_n] == local_size:
+                    if processed_index[chk_name_n] == local_size or processed_source_sizes.get(chk_name_n) == local_size:
                         found_dup = True
                         break
                 else:
@@ -2894,8 +3256,7 @@ def process_memory(memory, index, progress_callback=None, zip_file=None, zip_loc
                 c += 1
                 
             if found_dup:
-                # Cleanup if temp download
-                if local_path and TEMP_DIR in local_path and os.path.exists(local_path):
+                if local_path and is_path_inside(local_path, TEMP_DIR) and os.path.exists(local_path):
                     try: os.remove(local_path) 
                     except (OSError, IOError): pass
                 return {"id": mem_id, "status": "Duplicate", "reason": "Already exists (in batch)", "file": chk_name_n}
@@ -2914,12 +3275,15 @@ def process_memory(memory, index, progress_callback=None, zip_file=None, zip_loc
             res = process_zip(local_path, output_path, ts_epoch)
             res['id'] = mem_id
             if res['status'] == 'Error':
+                res.setdefault('date', date_str)
+                res.setdefault('download_url', download_url)
+                res.setdefault('media_type', media_type)
                 try:
                     copy_to_corrupted(local_path, local_filename)
                 except Exception as copy_err:
                     print(f"Failed to copy to corrupted: {copy_err}", flush=True)
 
-            if local_path and TEMP_DIR in local_path and os.path.exists(local_path):
+            if local_path and is_path_inside(local_path, TEMP_DIR) and os.path.exists(local_path):
                 try:
                     os.remove(local_path)
                 except (OSError, IOError):
@@ -2944,8 +3308,10 @@ def process_memory(memory, index, progress_callback=None, zip_file=None, zip_loc
                     )
                     res = process_top_level_overlay_sibling(local_path, overlay_temp_path, output_path, ts_epoch, media_type)
                     res['id'] = mem_id
+                    if local_size is not None and res.get('output_path'):
+                        remember_processed_output_path(res['output_path'], source_size=local_size)
 
-                    if local_path and TEMP_DIR in local_path and os.path.exists(local_path):
+                    if local_path and is_path_inside(local_path, TEMP_DIR) and os.path.exists(local_path):
                         try:
                             os.remove(local_path)
                         except (OSError, IOError):
@@ -2958,8 +3324,10 @@ def process_memory(memory, index, progress_callback=None, zip_file=None, zip_loc
 
                     return res
                 except Exception as e:
+                    if is_disk_full_error(e):
+                        raise
                     print(
-                        f"   [WARNING] Could not merge overlay sibling for {os.path.basename(zip_member_name)}: {e}. Saving main media only.",
+                        f"   [WARNING] Could not merge overlay sibling for {os.path.basename(zip_member_name)}: {redact_sensitive_text_for_human_report(str(e))}. Saving main media only.",
                         flush=True
                     )
                     release_reserved_output_path(reserved_output)
@@ -2982,15 +3350,8 @@ def process_memory(memory, index, progress_callback=None, zip_file=None, zip_loc
 
         atomic_copy_file(local_path, output_path)
 
-        if ts_epoch:
-            try:
-                os.utime(output_path, (ts_epoch, ts_epoch))
-            except (OSError, IOError):
-                pass
-            if normalize_media_kind(media_type) == "Video" or ext.lower() in (".mp4", ".mov", ".m4v"):
-                stamp_video_creation_time(output_path, ts_epoch)
-            else:
-                write_jpeg_exif_date(output_path, ts_epoch)
+        is_video_output = normalize_media_kind(media_type) == "Video" or ext.lower() in (".mp4", ".mov", ".m4v")
+        finalize_output_timestamps(output_path, ts_epoch, is_video=is_video_output)
 
         try:
             if os.path.getsize(output_path) <= 0:
@@ -2998,9 +3359,9 @@ def process_memory(memory, index, progress_callback=None, zip_file=None, zip_loc
         except OSError as e:
             raise ValueError(f"Could not stat processed file: {e}")
 
-        remember_processed_output_path(output_path)
+        remember_processed_output_path(output_path, source_size=local_size)
 
-        if local_path and TEMP_DIR in local_path and os.path.exists(local_path):
+        if local_path and is_path_inside(local_path, TEMP_DIR) and os.path.exists(local_path):
             try:
                 os.remove(local_path)
             except (OSError, IOError):
@@ -3026,7 +3387,7 @@ def process_memory(memory, index, progress_callback=None, zip_file=None, zip_loc
         except Exception as copy_err:
             print(f"Failed to copy to corrupted: {copy_err}", flush=True)
 
-        if local_path and TEMP_DIR in local_path and os.path.exists(local_path):
+        if local_path and is_path_inside(local_path, TEMP_DIR) and os.path.exists(local_path):
             try:
                 os.remove(local_path)
             except (OSError, IOError):
@@ -3035,7 +3396,7 @@ def process_memory(memory, index, progress_callback=None, zip_file=None, zip_loc
         return {
             "id": mem_id,
             "status": "Error",
-            "reason": str(e),
+            "reason": redact_sensitive_text_for_human_report(str(e)),
             "file": local_filename,
             "date": date_str,
             "download_url": download_url,
@@ -3050,6 +3411,19 @@ def main(limit=None, clear_output=True, progress_callback=None, zip_file=None, j
     # Declare global variable at the top of the function
     global ORIGINAL_TOTAL_MEMORIES, AUTO_UPLOAD_ENABLED, AUTO_DESTINATION_DIR, AUTO_CACHE_GB
     global AUTO_CACHE_LOW_GB, AUTO_UPLOAD_MODE, AUTO_STAGING_DIR, AUTO_MAX_UPLOAD_RETRIES
+    global expired_link_counter, CURRENT_BATCH_DIR
+
+    # Reset per-run module globals cleanly
+    ABORT_PROCESSING.clear()
+    PAUSE_REQUESTED.clear()
+    reset_runtime_disk_full_state()
+    with expired_link_lock:
+        expired_link_counter = 0
+    with filename_lock:
+        reserved_output_paths.clear()
+        processed_source_sizes.clear()
+    CURRENT_BATCH_DIR = None
+    clear_stale_stop_request_file()
 
     AUTO_UPLOAD_ENABLED = bool(auto_upload)
     AUTO_DESTINATION_DIR = destination_dir
@@ -3127,7 +3501,7 @@ def main(limit=None, clear_output=True, progress_callback=None, zip_file=None, j
         print("Using provided JSON data.", flush=True)
     else:
         print("Loading JSON...", flush=True)
-        with open(JSON_PATH, 'r') as f:
+        with open(JSON_PATH, 'r', encoding='utf-8') as f:
             data = json.load(f)
             
     invalid_row_count = 0
@@ -3222,7 +3596,8 @@ def main(limit=None, clear_output=True, progress_callback=None, zip_file=None, j
         if all_exist and existing_count > 0:
             print(f"✅ Fast Pass: All {existing_count} files verified on disk. Skipping extraction.", flush=True)
             
-            # Return immediately with "Up to Date" stats
+            # Return immediately with "Up to Date" stats.
+            # Do NOT emit a "complete" JSON event here — cli.py / __main__ emits the single complete event.
             stats = {
                 "success": 0,  # No NEW files processed
                 "duplicates": existing_count,  # All were already there
@@ -3233,9 +3608,6 @@ def main(limit=None, clear_output=True, progress_callback=None, zip_file=None, j
                 "videos": 0,
                 "total_size": 0
             }
-            
-            # Output a completion message for the UI
-            print(json.dumps({"type": "complete", "stats": stats}))
             
             return stats
         else:
@@ -3278,31 +3650,32 @@ def main(limit=None, clear_output=True, progress_callback=None, zip_file=None, j
     if manifest_missing_processed_indices and trust_manifest:
         print("Warning: Manifest missing processed indices; falling back to Verify Files.", flush=True)
         trust_manifest = False
+        used_trust_manifest = False
+        if not clear_output and not auto_upload and os.path.exists(OUTPUT_DIR):
+            verify_existing_files, verify_scan_processed_index = scan_existing_output_files(OUTPUT_DIR)
+            expected_verify_filenames = build_verify_expected_filenames(memories)
+            _, _, _, existing_indices = fast_pass_check(
+                memories,
+                OUTPUT_DIR,
+                progress_callback,
+                existing_files=verify_existing_files,
+                expected_filenames=expected_verify_filenames
+            )
+            if existing_indices:
+                processed_indices_set.update(existing_indices)
+                memories_with_index = [(i, m) for i, m in memories_with_index if i not in existing_indices]
+                logical_processed_before_run = len(processed_indices_set)
 
     # Output Directory Setup
     print("Clearing output directory configuration...")
     
     if clear_output:
-        # Safety guard: prevent deleting sensitive root directories
-        home = os.path.expanduser('~')
-        sensitive = {
-            os.path.abspath('/'),
-            os.path.abspath(home),
-            os.path.abspath(os.path.join(home, 'Documents')),
-            os.path.abspath(os.path.join(home, 'Downloads')),
-            os.path.abspath(os.path.join(home, 'Desktop')),
-            os.path.abspath(os.path.join(home, 'Pictures')),
-            os.path.abspath(os.path.join(home, 'Library')),
-        }
-        if os.path.abspath(OUTPUT_DIR) in sensitive:
-            raise ValueError("Refusing to clear a sensitive root directory. Please choose a subfolder.")
-        
-        # Block external drive roots (same check as set_config)
-        abs_output = os.path.abspath(OUTPUT_DIR)
-        if abs_output.startswith('/Volumes/'):
-            if abs_output.count('/') <= 2:
-                drive_name = os.path.basename(abs_output)
-                raise ValueError(f"Cannot use external drive root. Please create a subfolder (e.g., /Volumes/{drive_name}/DateBack_Output)")
+        # Safety guard: prevent deleting sensitive root directories (checks both abspath and realpath)
+        _validate_not_sensitive_root(OUTPUT_DIR, "Refusing to clear a sensitive root directory. Please choose a subfolder.")
+        if os.path.lexists(OUTPUT_DIR) and os.path.islink(OUTPUT_DIR):
+            raise ValueError(f"Refusing to clear symlinked output directory: {OUTPUT_DIR}")
+        if os.path.lexists(CORRUPTED_DIR) and os.path.islink(CORRUPTED_DIR):
+            raise ValueError(f"Refusing to clear symlinked corrupted directory: {CORRUPTED_DIR}")
         
         if os.path.exists(OUTPUT_DIR):
             shutil.rmtree(OUTPUT_DIR)
@@ -3354,6 +3727,9 @@ def main(limit=None, clear_output=True, progress_callback=None, zip_file=None, j
         if not upload_manager:
             return
         while not ABORT_PROCESSING.is_set() and not PAUSE_REQUESTED.is_set():
+            check_stop_request_file()
+            if PAUSE_REQUESTED.is_set():
+                break
             if upload_manager.has_fatal():
                 ABORT_PROCESSING.set()
                 break
@@ -3532,8 +3908,14 @@ def main(limit=None, clear_output=True, progress_callback=None, zip_file=None, j
         )
     
     for batch_num in range(start_batch, num_batches):
+        check_stop_request_file()
         if ABORT_PROCESSING.is_set():
             break
+        if PAUSE_REQUESTED.is_set():
+            print("Exiting gracefully after pause.", flush=True)
+            if upload_manager:
+                upload_manager.stop(wait=True, timeout=15)
+            sys.exit(0)
             
         # UI UX: Reset progress text to 'Processed: X / Total' immediately when processing starts
         # This replaces 'Verifying...' text and ensures 0% bar start
@@ -3566,7 +3948,6 @@ def main(limit=None, clear_output=True, progress_callback=None, zip_file=None, j
         batch_dir = ensure_batch_directory(batch_dir)
 
         # Set CURRENT_BATCH_DIR so all files are written directly to this batch folder
-        global CURRENT_BATCH_DIR
         CURRENT_BATCH_DIR = batch_dir
 
         print(f"\n--- Processing {batch_name} ({len(batch_memories)} files) ---", flush=True)
@@ -3578,7 +3959,10 @@ def main(limit=None, clear_output=True, progress_callback=None, zip_file=None, j
             enforce_auto_cache_backpressure()
         
         # Check space once per batch to reduce per-file overhead
-        check_space_and_wait(os.path.dirname(OUTPUT_DIR))
+        space_check_dir = AUTO_STAGING_DIR if auto_upload else os.path.dirname(OUTPUT_DIR)
+        check_space_and_wait(space_check_dir)
+        if auto_upload and AUTO_DESTINATION_DIR:
+            check_space_and_wait(AUTO_DESTINATION_DIR)
         
         # Check output directory is still available (detect ejected drives)
         try:
@@ -3598,7 +3982,41 @@ def main(limit=None, clear_output=True, progress_callback=None, zip_file=None, j
             pause_detected = False
             processed_orig_indices = []  # Track which indices actually completed
 
+            def _record_completed_future(future, orig_idx, mem_row):
+                nonlocal batch_count, batch_success_count, batch_images, batch_videos
+                try:
+                    res = future.result()
+                except Exception as exc:
+                    safe_err = redact_sensitive_text_for_human_report(str(exc))
+                    res = {
+                        "id": f"MEM_{orig_idx}",
+                        "status": "Error",
+                        "reason": f"Unexpected worker error: {safe_err}",
+                        "file": None,
+                        "date": mem_row.get("Date") if isinstance(mem_row, dict) else None,
+                        "download_url": mem_row.get("Media Download Url") if isinstance(mem_row, dict) else None,
+                        "media_type": mem_row.get("Media Type", "Image") if isinstance(mem_row, dict) else "Image",
+                    }
+                results.append(res)
+                batch_count += 1
+
+                # Track which original index completed successfully
+                if res.get('status') != 'Error':
+                    processed_orig_indices.append(orig_idx)
+                if res.get('status') == 'Success':
+                    batch_success_count += 1
+                    file_name = res.get('file', '') or ''
+                    if file_name.lower().endswith(('.mp4', '.mov', '.m4v')):
+                        batch_videos += 1
+                    elif file_name:
+                        batch_images += 1
+                    if auto_upload and upload_manager:
+                        output_file_path = res.get('output_path')
+                        if output_file_path:
+                            upload_manager.enqueue(output_file_path)
+
             def submit_next_work():
+                check_stop_request_file()
                 if ABORT_PROCESSING.is_set() or PAUSE_REQUESTED.is_set() or not work_items:
                     return False
                 if auto_upload and upload_manager:
@@ -3606,9 +4024,9 @@ def main(limit=None, clear_output=True, progress_callback=None, zip_file=None, j
                     if upload_manager.has_fatal():
                         ABORT_PROCESSING.set()
                         return False
-                local_idx, (orig_idx, mem) = work_items.popleft()
-                future = executor.submit(process_memory, mem, start_idx + local_idx, progress_callback, zip_file, zip_lock)
-                future_to_mem[future] = orig_idx
+                _, (orig_idx, mem) = work_items.popleft()
+                future = executor.submit(process_memory, mem, orig_idx, progress_callback, zip_file, zip_lock)
+                future_to_mem[future] = (orig_idx, mem)
                 return True
 
             while len(future_to_mem) < workers and work_items and not PAUSE_REQUESTED.is_set() and not ABORT_PROCESSING.is_set():
@@ -3616,34 +4034,24 @@ def main(limit=None, clear_output=True, progress_callback=None, zip_file=None, j
                     break
 
             while future_to_mem:
+                check_stop_request_file()
                 if ABORT_PROCESSING.is_set():
+                    # Collect results of any futures that have already finished before abandoning the rest
+                    already_done = [f for f in list(future_to_mem.keys()) if f.done()]
+                    for future in already_done:
+                        orig_idx, mem_row = future_to_mem.pop(future)
+                        _record_completed_future(future, orig_idx, mem_row)
                     executor.shutdown(wait=False, cancel_futures=True)
                     break
                 done, _ = concurrent.futures.wait(
                     list(future_to_mem.keys()),
+                    timeout=0.5,
                     return_when=concurrent.futures.FIRST_COMPLETED
                 )
 
                 for future in done:
-                    orig_idx = future_to_mem.pop(future)
-                    res = future.result()
-                    results.append(res)
-                    batch_count += 1
-
-                    # Track which original index completed successfully
-                    if res.get('status') != 'Error':
-                        processed_orig_indices.append(orig_idx)
-                    if res.get('status') == 'Success':
-                        batch_success_count += 1
-                        file_name = res.get('file', '')
-                        if file_name.lower().endswith('.mp4'):
-                            batch_videos += 1
-                        elif file_name:
-                            batch_images += 1
-                        if auto_upload and upload_manager:
-                            output_file_path = res.get('output_path')
-                            if output_file_path:
-                                upload_manager.enqueue(output_file_path)
+                    orig_idx, mem_row = future_to_mem.pop(future)
+                    _record_completed_future(future, orig_idx, mem_row)
 
                     if batch_count % 100 == 0:
                         print(f"  {batch_name}: {batch_count}/{len(batch_memories)}...")
@@ -3656,6 +4064,7 @@ def main(limit=None, clear_output=True, progress_callback=None, zip_file=None, j
                             executor.shutdown(wait=False, cancel_futures=True)
                             raise
 
+                check_stop_request_file()
                 if PAUSE_REQUESTED.is_set() and not pause_detected:
                     pause_detected = True
                     in_flight_count = len(future_to_mem)
@@ -3663,6 +4072,10 @@ def main(limit=None, clear_output=True, progress_callback=None, zip_file=None, j
 
                 if auto_upload and upload_manager and upload_manager.has_fatal():
                     ABORT_PROCESSING.set()
+                    already_done = [f for f in list(future_to_mem.keys()) if f.done()]
+                    for future in already_done:
+                        orig_idx, mem_row = future_to_mem.pop(future)
+                        _record_completed_future(future, orig_idx, mem_row)
                     executor.shutdown(wait=False, cancel_futures=True)
                     break
 
@@ -3725,7 +4138,7 @@ def main(limit=None, clear_output=True, progress_callback=None, zip_file=None, j
                 
                 print("Exiting gracefully after pause.", flush=True)
                 if upload_manager:
-                    upload_manager.stop(wait=False)
+                    upload_manager.stop(wait=True, timeout=15)
                 sys.exit(0)
         
         # Mark indices conservatively if batch was interrupted.
@@ -3755,7 +4168,7 @@ def main(limit=None, clear_output=True, progress_callback=None, zip_file=None, j
             except (OSError, IOError): 
                 pass
         
-        # Save progress after completing this batch
+        # Save progress after completing this batch (mark partial if aborted)
         save_batch_progress(
             batch_num,
             num_batches,
@@ -3765,6 +4178,7 @@ def main(limit=None, clear_output=True, progress_callback=None, zip_file=None, j
             output_dir=OUTPUT_DIR,
             icloud_mode=pause_batches,
             actual_file_count=total_files_organized,
+            batch_completed=not ABORT_PROCESSING.is_set(),
             raise_on_error=bool(trust_manifest or auto_upload),
             progress_callback=progress_callback,
             images=manifest_images_count + session_images,
@@ -3802,6 +4216,9 @@ def main(limit=None, clear_output=True, progress_callback=None, zip_file=None, j
             
             # Poll for the resume signal file
             while not ABORT_PROCESSING.is_set() and not PAUSE_REQUESTED.is_set():
+                check_stop_request_file()
+                if PAUSE_REQUESTED.is_set():
+                    break
                 if os.path.exists(resume_signal_file):
                     print("DEBUG: Resume signal file detected! Continuing...", flush=True)
                     sys.stdout.flush()
@@ -3859,18 +4276,23 @@ def main(limit=None, clear_output=True, progress_callback=None, zip_file=None, j
     # This prevents duplicate processing and gives users control
     # clear_batch_progress()
 
-    # Cleanup 0-byte placeholders (skip if aborted)
+    # Cleanup 0-byte placeholders (skip if aborted; never touch dotfiles or symlinks)
     if not ABORT_PROCESSING.is_set():
         print("Cleaning up 0-byte placeholder files...")
         cleaned = 0
-        for root, _, files in os.walk(OUTPUT_DIR):
+        for root, dirs, files in os.walk(OUTPUT_DIR):
+            dirs[:] = [d for d in dirs if not d.startswith('.')]
             if ABORT_PROCESSING.is_set():
                 print("Cleanup aborted by user.")
                 break
             for f in files:
                 if ABORT_PROCESSING.is_set():
                     break
+                if f.startswith('.'):
+                    continue
                 p = os.path.join(root, f)
+                if os.path.islink(p):
+                    continue
                 try:
                     if os.path.getsize(p) == 0:
                         os.remove(p)
@@ -3910,7 +4332,7 @@ def main(limit=None, clear_output=True, progress_callback=None, zip_file=None, j
         if s == 'Success': 
             current_run_success += 1
             file_name = res.get('file') or ''
-            if file_name.lower().endswith('.mp4'):
+            if file_name.lower().endswith(('.mp4', '.mov', '.m4v')):
                 current_run_videos += 1
             elif file_name:
                 current_run_images += 1
@@ -3926,6 +4348,7 @@ def main(limit=None, clear_output=True, progress_callback=None, zip_file=None, j
         success_count = resolve_final_auto_upload_success_count(manifest_processed_count, total_files_organized)
         images_count = manifest_images_count + session_images
         videos_count = manifest_videos_count + session_videos
+        total_size = upload_manager.uploaded_bytes if upload_manager else 0
     else:
         for root, _, files in os.walk(OUTPUT_DIR):
             for f in files:
@@ -3937,7 +4360,7 @@ def main(limit=None, clear_output=True, progress_callback=None, zip_file=None, j
                     if filesize > 0:  # Only count non-placeholder files
                         success_count += 1
                         total_size += filesize
-                        if f.lower().endswith('.mp4'):
+                        if f.lower().endswith(('.mp4', '.mov', '.m4v')):
                             videos_count += 1
                         else:
                             images_count += 1
@@ -3990,13 +4413,7 @@ def main(limit=None, clear_output=True, progress_callback=None, zip_file=None, j
     if cloud_delivery_summary:
         stats.update(cloud_delivery_summary)
 
-    with open(REPORT_FILE, 'w') as f:
-        json.dump(results, f, indent=2)
-
-    redacted_report = [redact_result_for_shareable_report(item) for item in results]
-    redacted_report_file = os.path.join(os.path.dirname(REPORT_FILE) or ".", "detailed_report_redacted.json")
-    with open(redacted_report_file, "w") as f:
-        json.dump(redacted_report, f, indent=2)
+    redacted_report_file = write_detailed_reports(REPORT_FILE, results)
     print(f"Shareable redacted report saved to {redacted_report_file}", flush=True)
 
     print(f"Done! Detailed report saved to {REPORT_FILE}", flush=True)
@@ -4113,6 +4530,7 @@ def process_from_zip(zip_path, output_root=None, limit=None, progress_callback=N
             base_zip = os.path.basename(zip_path)
             match = re.search(r'mydata~(\d+)', base_zip)
             
+            processed_dir = None
             if match:
                  epoch_ms = int(match.group(1))
                  try:
@@ -4121,11 +4539,38 @@ def process_from_zip(zip_path, output_root=None, limit=None, progress_callback=N
                  except Exception:
                      folder_suffix = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
             else:
-                 folder_suffix = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+                 # For renamed ZIPs, reuse an existing manifest's output_dir under output_root
+                 # so resuming does not spawn a brand-new Processed_Memories_<now> folder each run.
+                 reused_output_dir = None
+                 for mf_name in (".batch_progress.json", ".batch_progress"):
+                     mf_path = os.path.join(output_root, mf_name)
+                     if os.path.exists(mf_path) and not os.path.islink(mf_path):
+                         try:
+                             with open(mf_path, 'r', encoding='utf-8') as mf:
+                                 mf_data = json.load(mf)
+                             cand_dir = mf_data.get("output_dir") if isinstance(mf_data, dict) else None
+                             if (
+                                 isinstance(cand_dir, str)
+                                 and cand_dir
+                                 and os.path.isdir(cand_dir)
+                                 and not os.path.islink(cand_dir)
+                                 and is_path_inside(cand_dir, output_root)
+                                 and os.path.realpath(cand_dir) != os.path.realpath(output_root)
+                             ):
+                                 reused_output_dir = cand_dir
+                                 break
+                         except Exception:
+                             pass
+                 if reused_output_dir:
+                     processed_dir = reused_output_dir
+                     folder_suffix = os.path.basename(reused_output_dir).replace("Processed_Memories_", "", 1)
+                 else:
+                     folder_suffix = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
             
-            processed_dir_name = f"Processed_Memories_{folder_suffix}"
+            if processed_dir is None:
+                processed_dir_name = f"Processed_Memories_{folder_suffix}"
+                processed_dir = os.path.join(output_root, processed_dir_name)
             raw_dl_name = f"Raw_Downloads_{folder_suffix}"
-            processed_dir = os.path.join(output_root, processed_dir_name)
 
             # set_config: processed_dir is where files go, output_root is where temp/corrupted/report go
             set_config("IN_MEMORY", "ZIP_STREAM", processed_dir, raw_dl_name=raw_dl_name, output_root=output_root)
@@ -4159,7 +4604,7 @@ def process_from_zip(zip_path, output_root=None, limit=None, progress_callback=N
             return result
 
     except Exception as e:
-        print(f"Critical workflow error: {e}")
+        print(f"Critical workflow error: {redact_sensitive_text_for_human_report(str(e))}")
         raise e
 
 def retry_failed_entries(
@@ -4179,6 +4624,7 @@ def retry_failed_entries(
     In auto-upload mode, retried files go through staging -> upload -> delete.
     """
     reset_runtime_disk_full_state()
+    PAUSE_REQUESTED.clear()
     results = []
     stats = {'success': 0, 'errors': 0, 'duplicates': 0, 'images': 0, 'videos': 0, 'auto_upload': bool(auto_upload)}
 
@@ -4190,6 +4636,7 @@ def retry_failed_entries(
     resolved_destination_dir = None
 
     processing_root = canonicalize_dir_path(output_root)
+    clear_stale_stop_request_file(base_dir=processing_root)
     output_base_dir = None
     if auto_upload_enabled:
         if not destination_dir:
@@ -4259,10 +4706,57 @@ def retry_failed_entries(
     total = len(failed_entries)
     print(f"Retrying {total} failed entries...", flush=True)
 
+    retry_cache_pause_active = False
+
+    def enforce_retry_cache_backpressure():
+        nonlocal retry_cache_pause_active
+        if not upload_manager:
+            return
+        while not ABORT_PROCESSING.is_set() and not PAUSE_REQUESTED.is_set():
+            check_stop_request_file(base_dir=processing_root)
+            if PAUSE_REQUESTED.is_set():
+                break
+            if upload_manager.has_fatal():
+                ABORT_PROCESSING.set()
+                break
+            staging_bytes = upload_manager.staging_bytes()
+            if staging_bytes >= upload_manager.cache_bytes:
+                if not retry_cache_pause_active:
+                    upload_manager.emit(
+                        "auto_pause",
+                        last_file=None,
+                        reason="cache_full",
+                        staging_gb=round(staging_bytes / (1024**3), 3),
+                        cache_gb=cache_gb
+                    )
+                    retry_cache_pause_active = True
+                time.sleep(1)
+                continue
+            if retry_cache_pause_active and staging_bytes <= upload_manager.cache_low_bytes:
+                upload_manager.emit(
+                    "auto_resume",
+                    last_file=None,
+                    staging_gb=round(staging_bytes / (1024**3), 3),
+                    cache_low_gb=cache_low_gb
+                )
+                retry_cache_pause_active = False
+                break
+            if not retry_cache_pause_active:
+                break
+            time.sleep(1)
+
+    used_output_paths = set()
+
     try:
         for idx, entry in enumerate(failed_entries):
-            if ABORT_PROCESSING.is_set():
+            check_stop_request_file(base_dir=processing_root)
+            if ABORT_PROCESSING.is_set() or PAUSE_REQUESTED.is_set():
                 break
+
+            if auto_upload_enabled:
+                enforce_retry_cache_backpressure()
+                if ABORT_PROCESSING.is_set() or PAUSE_REQUESTED.is_set():
+                    break
 
             if progress_callback:
                 progress_callback((idx + 1, total))
@@ -4298,12 +4792,8 @@ def retry_failed_entries(
                     results.append({**entry, 'retry_status': 'Error', 'retry_reason': 'Blocked: Invalid download URL'})
                     continue
 
-                if media_type == 'Video':
-                    ext = '.mp4'
-                    stats['videos'] += 1
-                else:
-                    ext = '.jpg'
-                    stats['images'] += 1
+                is_video_entry = normalize_media_kind(media_type) == 'Video'
+                ext = '.mp4' if is_video_entry else '.jpg'
 
                 if auto_upload_enabled:
                     output_dir = resolve_auto_upload_retry_batch_dir(
@@ -4313,10 +4803,13 @@ def retry_failed_entries(
                         batch_size=500,
                     )
                 else:
-                    batch_folders = sorted([
-                        d for d in os.listdir(output_base_dir)
-                        if d.startswith('Batch_') and os.path.isdir(os.path.join(output_base_dir, d))
-                    ])
+                    batch_folders = sorted(
+                        [
+                            d for d in os.listdir(output_base_dir)
+                            if parse_batch_folder_number(d) is not None and os.path.isdir(os.path.join(output_base_dir, d))
+                        ],
+                        key=lambda name: parse_batch_folder_number(name)
+                    )
 
                     if batch_folders:
                         last_batch = batch_folders[-1]
@@ -4326,7 +4819,7 @@ def retry_failed_entries(
                             if os.path.isfile(os.path.join(last_batch_dir, f))
                         ])
                         if files_in_last_batch >= 500:
-                            batch_num = int(last_batch.split('_')[1])
+                            batch_num = parse_batch_folder_number(last_batch) + 1
                             new_batch_name = f"Batch_{batch_num + 1:02d}"
                             output_dir = os.path.join(output_base_dir, new_batch_name)
                             output_dir = ensure_batch_directory(output_dir)
@@ -4336,13 +4829,14 @@ def retry_failed_entries(
                         output_dir = output_base_dir
 
                 base_name = f"{timestamp_name}{ext}"
-                output_path = os.path.join(output_dir, base_name)
+                output_path = os.path.abspath(os.path.join(output_dir, base_name))
 
                 counter = 1
-                while os.path.exists(output_path):
+                while output_path in used_output_paths or os.path.exists(output_path):
                     base_name = f"{timestamp_name}_{counter}{ext}"
-                    output_path = os.path.join(output_dir, base_name)
+                    output_path = os.path.abspath(os.path.join(output_dir, base_name))
                     counter += 1
+                used_output_paths.add(output_path)
 
                 try:
                     atomic_write_stream_to_file(
@@ -4350,7 +4844,7 @@ def retry_failed_entries(
                         output_path
                     )
                 except ExpiredDownloadLinkError as e:
-                    print(f"  ❌ {e}", flush=True)
+                    print(f"  ❌ {redact_sensitive_text_for_human_report(str(e))}", flush=True)
                     stats['errors'] += 1
                     results.append({**entry, 'retry_status': 'Error', 'retry_reason': 'Download link expired'})
                     continue
@@ -4361,19 +4855,37 @@ def retry_failed_entries(
                         stats['errors'] += 1
                         results.append({**entry, 'retry_status': 'Error', 'retry_reason': f'HTTP {status_code}'})
                         continue
-                    print(f"  ❌ Download failed: {e}", flush=True)
+                    safe_err = redact_sensitive_text_for_human_report(str(e))
+                    print(f"  ❌ Download failed: {safe_err}", flush=True)
                     stats['errors'] += 1
-                    results.append({**entry, 'retry_status': 'Error', 'retry_reason': f'Download error: {e}'})
+                    results.append({**entry, 'retry_status': 'Error', 'retry_reason': f'Download error: {safe_err}'})
+                    continue
+                except OSError as e:
+                    if is_disk_full_error(e):
+                        emit_runtime_disk_full(
+                            progress_callback,
+                            path_value=output_path,
+                            error=e
+                        )
+                        stats['errors'] += 1
+                        results.append({**entry, 'retry_status': 'Error', 'retry_reason': 'DISK_FULL: No space left on device'})
+                        break
+                    safe_err = redact_sensitive_text_for_human_report(str(e))
+                    print(f"  ❌ Download failed: {safe_err}", flush=True)
+                    stats['errors'] += 1
+                    results.append({**entry, 'retry_status': 'Error', 'retry_reason': f'Download error: {safe_err}'})
                     continue
                 except ValueError as e:
-                    print(f"  ❌ Download aborted: {e}", flush=True)
+                    safe_err = redact_sensitive_text_for_human_report(str(e))
+                    print(f"  ❌ Download aborted: {safe_err}", flush=True)
                     stats['errors'] += 1
-                    results.append({**entry, 'retry_status': 'Error', 'retry_reason': str(e)})
+                    results.append({**entry, 'retry_status': 'Error', 'retry_reason': safe_err})
                     continue
                 except Exception as e:
-                    print(f"  ❌ Download failed: {e}", flush=True)
+                    safe_err = redact_sensitive_text_for_human_report(str(e))
+                    print(f"  ❌ Download failed: {safe_err}", flush=True)
                     stats['errors'] += 1
-                    results.append({**entry, 'retry_status': 'Error', 'retry_reason': f'Download error: {e}'})
+                    results.append({**entry, 'retry_status': 'Error', 'retry_reason': f'Download error: {safe_err}'})
                     continue
 
                 if is_zip_file(output_path):
@@ -4401,9 +4913,19 @@ def retry_failed_entries(
                     try:
                         apply_retry_timestamp(output_path, date_str)
                     except OSError as e:
+                        if is_disk_full_error(e):
+                            emit_runtime_disk_full(progress_callback, path_value=output_path, error=e)
+                            stats['errors'] += 1
+                            results.append({**entry, 'retry_status': 'Error', 'retry_reason': 'DISK_FULL: No space left on device'})
+                            break
                         print(f"  ⚠️ Could not restore original timestamp: {e}", flush=True)
 
+                staged_id = None
                 if upload_manager:
+                    try:
+                        staged_id = compute_staged_id(output_path)
+                    except OSError:
+                        staged_id = None
                     upload_manager.enqueue(output_path)
                     retry_enqueued += 1
                     if RETRY_UPLOAD_DEBUG_ENABLED:
@@ -4411,39 +4933,60 @@ def retry_failed_entries(
 
                 print(f"  ✅ Saved: {base_name}", flush=True)
                 stats['success'] += 1
+                if is_video_entry:
+                    stats['videos'] += 1
+                else:
+                    stats['images'] += 1
                 result_entry = {**entry, 'retry_status': 'Success', 'output_file': base_name}
                 if auto_upload_enabled:
                     result_entry['_staged_path'] = output_path
+                    result_entry['_staged_id'] = staged_id
                 results.append(result_entry)
 
             except Exception as e:
-                print(f"  ❌ Error: {e}", flush=True)
+                if is_disk_full_error(e):
+                    emit_runtime_disk_full(progress_callback, path_value=output_base_dir, error=e)
+                    stats['errors'] += 1
+                    results.append({**entry, 'retry_status': 'Error', 'retry_reason': 'DISK_FULL: No space left on device'})
+                    break
+                safe_err = redact_sensitive_text_for_human_report(str(e))
+                print(f"  ❌ Error: {safe_err}", flush=True)
                 stats['errors'] += 1
-                results.append({**entry, 'retry_status': 'Error', 'retry_reason': str(e)})
+                results.append({**entry, 'retry_status': 'Error', 'retry_reason': safe_err})
 
         if upload_manager:
             if RETRY_UPLOAD_DEBUG_ENABLED:
                 print(f"[RETRY_UPLOAD_DEBUG] waiting for uploader drain; enqueued={retry_enqueued}", flush=True)
             upload_manager.wait_for_drain()
-            upload_manager.stop(wait=True)
+            upload_manager.stop(wait=True, timeout=15)
             if upload_manager.has_fatal():
                 fatal_message = upload_manager.fatal_message() or "Auto upload fatal error during retry"
                 upload_manager.mark_remaining_failed(fatal_message)
+                disk_full_details = get_runtime_disk_full_context()
+                if disk_full_details:
+                    raise RuntimeDiskFullError(disk_full_details.get("message", fatal_message), details=disk_full_details)
                 raise RuntimeError(fatal_message)
 
             delivered = 0
             for result in results:
                 staged_path = result.get('_staged_path')
+                expected_staged_id = result.get('_staged_id')
                 if not staged_path or result.get('retry_status') != 'Success':
                     continue
                 done_record = upload_ledger.get_done_record_for_staged_path(staged_path) if upload_ledger else None
-                if done_record and done_record.get("dest_path"):
+                record_staged_id = done_record.get("staged_id") if done_record else None
+                id_matches = (not expected_staged_id) or (record_staged_id == expected_staged_id)
+                if done_record and done_record.get("dest_path") and id_matches:
                     result['output_file'] = os.path.basename(done_record.get("dest_path"))
                     delivered += 1
                 else:
                     result['retry_status'] = 'Error'
                     result['retry_reason'] = 'Upload to destination did not complete'
                     stats['success'] = max(0, stats['success'] - 1)
+                    if normalize_media_kind(result.get('media_type')) == 'Video':
+                        stats['videos'] = max(0, stats['videos'] - 1)
+                    else:
+                        stats['images'] = max(0, stats['images'] - 1)
                     stats['errors'] += 1
 
             if RETRY_UPLOAD_DEBUG_ENABLED:
@@ -4474,11 +5017,11 @@ def retry_failed_entries(
 
     finally:
         if upload_manager:
-            upload_manager.stop(wait=True)
+            upload_manager.stop(wait=True, timeout=15)
 
     report_path = os.path.join(processing_root, 'detailed_report.json')
     try:
-        with open(report_path, 'r') as f:
+        with open(report_path, 'r', encoding='utf-8') as f:
             full_report = json.load(f)
 
         for result in results:
@@ -4492,10 +5035,17 @@ def retry_failed_entries(
                     full_report[i]['retry_status'] = 'Success'
                     break
 
-        atomic_write_text(report_path, json.dumps(full_report, indent=2))
+        write_detailed_reports(report_path, full_report)
         print(f"Updated {report_path}", flush=True)
     except Exception as e:
         print(f"Could not update report: {e}", flush=True)
+
+    disk_full_details = get_runtime_disk_full_context()
+    if disk_full_details:
+        raise RuntimeDiskFullError(
+            disk_full_details.get("message", "DateBack stopped because the drive ran out of space."),
+            details=disk_full_details
+        )
 
     print(f"\nRetry Summary: {stats['success']} succeeded, {stats['errors']} failed", flush=True)
     stats['results'] = results
@@ -4559,5 +5109,5 @@ if __name__ == "__main__":
             sys.stdout.flush()
 
     except Exception as e:
-        print(f"Error: {e}", flush=True)
+        print(f"Error: {redact_sensitive_text_for_human_report(str(e))}", flush=True)
         sys.exit(1)

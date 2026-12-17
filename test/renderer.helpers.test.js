@@ -357,8 +357,8 @@ test('renderer delegates visibility helper to rendererHelpers module without inl
         'renderer.js should not contain inline fallback for computeModeVisibilityState');
     // Helpers module (renderer.helpers.js) owns the authoritative implementation
     const helpersSource = fs.readFileSync(path.resolve(__dirname, '..', 'src', 'renderer.helpers.js'), 'utf8');
-    assert.ok(helpersSource.includes('pauseAfterBatchDisabled: !computerEnabled || isProcessing'),
+    assert.ok(helpersSource.includes('pauseAfterBatchDisabled: !computerEnabled || controlsLocked'),
         'renderer.helpers.js must contain pauseAfterBatchDisabled logic');
-    assert.ok(helpersSource.includes('disableComputerModeCheckbox: isProcessing'));
-    assert.ok(helpersSource.includes('disableCloudModeCheckbox: isProcessing'));
+    assert.ok(helpersSource.includes('disableComputerModeCheckbox: controlsLocked'));
+    assert.ok(helpersSource.includes('disableCloudModeCheckbox: controlsLocked'));
 });

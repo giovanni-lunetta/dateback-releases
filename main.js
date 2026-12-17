@@ -1,16 +1,26 @@
-const { app, BrowserWindow, ipcMain, dialog, shell, Menu } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, shell, Menu, powerSaveBlocker, powerMonitor } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const { spawn, spawnSync } = require('child_process');
-const { fileURLToPath } = require('url');
-const AdmZip = require('adm-zip');
+const { fileURLToPath, pathToFileURL } = require('url');
 const checkDiskSpace = require('check-disk-space').default;
 const { autoUpdater } = require('electron-updater');
 const Logger = require('./src/logger');
 const SupportLogs = require('./src/supportLogs');
-const { DEFAULT_CACHE_GB, DEFAULT_CACHE_LOW_GB, DEFAULT_MAX_UPLOAD_RETRIES, MAX_ZIP_ENTRIES } = require('./src/constants');
-const { sanitizePathInput, getCanonicalPath, isSensitiveRoot, createValidateAndCanonicalizeOutputDir } = require('./src/main/security/paths');
+const { DEFAULT_CACHE_GB, DEFAULT_CACHE_LOW_GB, DEFAULT_MAX_UPLOAD_RETRIES } = require('./src/constants');
+const {
+    realpathSyncNative,
+    normalizePathForCompare,
+    sanitizePathInput,
+    getCanonicalPath,
+    isSensitiveRoot,
+    getSensitiveRootError,
+    isNormalizedPathInSet,
+    createValidateAndCanonicalizeOutputDir
+} = require('./src/main/security/paths');
 const { openExternalSafely } = require('./src/main/security/urls');
+const { inspectZipArchive } = require('./src/main/zipInspector');
+const { createLineBuffer, appendTailCapped } = require('./src/main/lineBuffer');
 
 // Load environment variables from .env file only during local development.
 if (!app.isPackaged) {
@@ -28,21 +38,28 @@ autoUpdater.allowDowngrade = false;  // Prevent downgrade attacks
 autoUpdater.allowPrerelease = false; // Only stable releases
 
 let mainWindow;
-let pythonProcess = null;
 let organizerProcess = null;
-let caffeinateProcess = null; // Sleep prevention process
+let jobStarting = false;
+let powerSaveBlockerId = null; // Electron powerSaveBlocker handle
 let currentValidatedOutputDir = null; // Store validated output dir for secure resume
 let approvedOutputDirs = new Set(); // Track user-approved output directories
 let approvedAutoUploadDestinationDirs = new Set(); // Track user-approved cloud destination directories
 let approvedAutoUploadStagingDirs = new Set(); // Track user-approved explicit staging directories
+let approvedRevealOnlyDirs = new Set(); // Reveal-only set for ZIP folders (survives start-processing, never grants write/delete)
+let approvedDiscoveryReadDirs = new Set(); // User-selected folders approved for ZIP discovery/read
 let approvedZipFiles = new Set(); // Track exact ZIP files chosen through the file picker
 let trustedRendererDocumentKey = null;
 let pendingUpdateInfo = null; // Deferred update-available info when a job is running
+let pendingUpdateDownloaded = false; // Deferred update-downloaded prompt when a job is running
 const TRUSTED_RENDERER_PROTOCOLS = new Set(['file:', 'app:']);
 const DEBUG_SECURITY = String(process.env.DATEBACK_DEBUG_SECURITY || '').toLowerCase();
 const SECURITY_DEBUG_ENABLED = DEBUG_SECURITY === '1' || DEBUG_SECURITY === 'true' || DEBUG_SECURITY === 'yes' || DEBUG_SECURITY === 'on';
 
 const ORGANIZER_WORKER_STATE_FILE = 'organizer-worker-state.json';
+const STOP_REQUEST_FILENAME = '.dateback_stop_request';
+const MAX_MANIFEST_BYTES = 50 * 1024 * 1024; // 50 MiB cap on manifest JSON reads
+const STOP_GRACE_POSIX_MS = 15000;
+const STOP_GRACE_WIN_MS = 20000;
 const FOLDER_SELECTION_PURPOSES = new Set(['output', 'destination', 'staging']);
 
 // Support Logs System
@@ -50,20 +67,18 @@ let logger = null;
 let supportLogs = null;
 let lastError = null;
 let isQuitting = false;
+let allowWindowCloseDuringJob = false;
+let isQuitAndInstall = false;
 let lastPythonSampleLogAt = 0; // Rate limit for Python stdout sampling
+
+function getDialogParentWindow() {
+    return (mainWindow && !mainWindow.isDestroyed()) ? mainWindow : undefined;
+}
 
 function respondError(message, errorType) {
     const payload = { success: false, error: message };
     if (errorType) payload.errorType = errorType;
     return payload;
-}
-
-function setPythonProcess(proc) {
-    pythonProcess = proc;
-}
-
-function clearPythonProcess() {
-    pythonProcess = null;
 }
 
 function setOrganizerProcess(proc) {
@@ -73,8 +88,10 @@ function setOrganizerProcess(proc) {
 function clearOrganizerProcess(proc = null) {
     if (!proc || organizerProcess === proc) {
         organizerProcess = null;
-        // If a system update arrived while the job was running, show the dialog now
-        if (pendingUpdateInfo) {
+        if (pendingUpdateDownloaded) {
+            pendingUpdateDownloaded = false;
+            setImmediate(() => showUpdateDownloadedDialog());
+        } else if (pendingUpdateInfo) {
             const info = pendingUpdateInfo;
             pendingUpdateInfo = null;
             setImmediate(() => showUpdateAvailableDialog(info));
@@ -94,32 +111,34 @@ function restoreSessionOutputDir(previousDir) {
     currentValidatedOutputDir = previousDir;
 }
 
-function stopCaffeinateSafely() {
-    if (caffeinateProcess) {
-        caffeinateProcess.kill();
-        caffeinateProcess = null;
+function stopSleepPreventionSafely() {
+    try {
+        const blocker = getMainDep('powerSaveBlocker', powerSaveBlocker);
+        if (powerSaveBlockerId !== null && blocker) {
+            if (typeof blocker.isStarted !== 'function' || blocker.isStarted(powerSaveBlockerId)) {
+                blocker.stop(powerSaveBlockerId);
+            }
+        }
+    } catch (e) {
+        console.warn('Could not stop sleep prevention:', e.message);
+    } finally {
+        powerSaveBlockerId = null;
     }
 }
 
-function startCaffeinateSafely() {
+function startSleepPreventionSafely() {
     try {
-        if (process.platform === 'win32') {
-            caffeinateProcess = spawnProcess('powershell.exe', [
-                '-NoProfile', '-NonInteractive', '-Command',
-                'Add-Type -TypeDefinition \'using System; using System.Runtime.InteropServices; ' +
-                'public class SleepGuard { [DllImport("kernel32.dll")] ' +
-                'public static extern uint SetThreadExecutionState(uint f); }\'; ' +
-                '[SleepGuard]::SetThreadExecutionState(0x80000001); ' +
-                'while($true){Start-Sleep 30}'
-            ], { shell: false });
-        } else {
-            caffeinateProcess = spawnProcess('caffeinate', ['-i'], { shell: false });
+        const blocker = getMainDep('powerSaveBlocker', powerSaveBlocker);
+        if (!blocker || typeof blocker.start !== 'function') {
+            return;
         }
-        caffeinateProcess.on('error', (err) => {
-            console.warn('Could not start sleep prevention:', err.message);
-        });
+        if (powerSaveBlockerId !== null && (typeof blocker.isStarted !== 'function' || blocker.isStarted(powerSaveBlockerId))) {
+            return;
+        }
+        powerSaveBlockerId = blocker.start('prevent-app-suspension');
     } catch (e) {
         console.warn('Sleep prevention not available:', e.message);
+        powerSaveBlockerId = null;
     }
 }
 
@@ -148,10 +167,15 @@ function normalizeWorkerMatchToken(value) {
         normalized = getCanonicalPath(normalized);
     }
     normalized = path.normalize(normalized);
-    if (process.platform === 'win32') {
+    if (process.platform === 'win32' || process.platform === 'darwin') {
         normalized = normalized.toLowerCase();
     }
     return normalized;
+}
+
+function isGenericInterpreterCommand(command) {
+    const base = path.basename(String(command || '').trim()).toLowerCase();
+    return /^python(\d+(\.\d+)*)?(\.exe)?$/.test(base);
 }
 
 function buildOrganizerVerificationTokens(organizer) {
@@ -170,21 +194,32 @@ function buildOrganizerVerificationTokens(organizer) {
         tokens.push(normalized);
     };
 
-    if (typeof organizer.command === 'string' && organizer.command.trim()) {
-        addToken(organizer.command);
-        addToken(path.basename(organizer.command.trim()));
+    const cmd = typeof organizer.command === 'string' ? organizer.command.trim() : '';
+    const isGenericPython = isGenericInterpreterCommand(cmd);
+
+    if (cmd) {
+        if (!isGenericPython) {
+            addToken(cmd);
+            addToken(path.basename(cmd));
+        } else {
+            addToken(path.basename(cmd));
+        }
     }
 
-    if (Array.isArray(organizer.args)) {
-        for (const arg of organizer.args) {
-            if (typeof arg !== 'string' || !arg.trim()) {
-                continue;
-            }
-            if (path.isAbsolute(arg.trim())) {
-                addToken(arg.trim());
-                break;
+    // Only include the bundled/dev worker script path (e.g. python/cli.py), never user data paths (--zip / --output).
+    if (Array.isArray(organizer.args) && organizer.args.length > 0) {
+        const firstArg = organizer.args[0];
+        if (typeof firstArg === 'string' && firstArg.trim() && !firstArg.trim().startsWith('-')) {
+            const trimmed = firstArg.trim();
+            if (isGenericPython || trimmed.toLowerCase().endsWith('cli.py')) {
+                addToken(trimmed);
             }
         }
+    }
+
+    // If command is a generic interpreter without an identifying script token, refuse to generate weak tokens.
+    if (isGenericPython && tokens.length < 2) {
+        return [];
     }
 
     return tokens;
@@ -202,7 +237,6 @@ function buildTrackedWorkerState(proc, organizer, extra = {}) {
     return {
         pid,
         command: typeof organizer?.command === 'string' ? organizer.command : null,
-        args: Array.isArray(organizer?.args) ? organizer.args : [],
         verificationTokens,
         updatedAt: new Date().toISOString(),
         ...extra
@@ -321,25 +355,62 @@ function getTrackedWorkerCommandText(pid) {
 }
 
 function trackedWorkerStateMatchesCommand(state, commandText) {
-    if (!state || !Array.isArray(state.verificationTokens)) {
+    if (!state || !Array.isArray(state.verificationTokens) || state.verificationTokens.length === 0) {
         return false;
     }
     if (typeof commandText !== 'string' || !commandText.trim()) {
         return false;
     }
 
-    const haystack = process.platform === 'win32'
+    const haystack = (process.platform === 'win32' || process.platform === 'darwin')
         ? commandText.toLowerCase()
         : commandText;
-    const absoluteTokens = state.verificationTokens.filter((token) => path.isAbsolute(token));
-    if (absoluteTokens.length > 0) {
-        return absoluteTokens.some((token) => haystack.includes(token));
-    }
-    return state.verificationTokens.every((token) => haystack.includes(token));
+
+    return state.verificationTokens.every((token) => {
+        if (typeof token !== 'string' || !token.trim()) {
+            return false;
+        }
+        const normalizedToken = (process.platform === 'win32' || process.platform === 'darwin')
+            ? token.toLowerCase()
+            : token;
+        return haystack.includes(normalizedToken);
+    });
 }
 
-function terminateTrackedWorkerProcessTree(pid) {
-    const terminateTrackedWorkerProcessTreeFn = getMainDep('terminateTrackedWorkerProcessTree', (targetPid) => {
+function signalProcessGroupOrPid(pid, signal) {
+    const processKill = getMainDep('processKill', process.kill.bind(process));
+    try {
+        // Negative PID targets the entire detached process group on POSIX
+        processKill(-pid, signal);
+        return true;
+    } catch (groupErr) {
+        if (groupErr && groupErr.code === 'ESRCH') {
+            // Process group gone; try direct PID as fallback
+            try {
+                processKill(pid, signal);
+                return true;
+            } catch (pidErr) {
+                if (pidErr && pidErr.code === 'ESRCH') {
+                    return false;
+                }
+                throw pidErr;
+            }
+        }
+        // EPERM or unsupported: try direct PID
+        try {
+            processKill(pid, signal);
+            return true;
+        } catch (pidErr) {
+            if (pidErr && pidErr.code === 'ESRCH') {
+                return false;
+            }
+            throw pidErr;
+        }
+    }
+}
+
+function terminateTrackedWorkerProcessTree(pid, { force = false } = {}) {
+    const terminateTrackedWorkerProcessTreeFn = getMainDep('terminateTrackedWorkerProcessTree', (targetPid, opts = {}) => {
         const parsedPid = Number(targetPid);
         if (!Number.isInteger(parsedPid) || parsedPid <= 0) {
             return false;
@@ -357,23 +428,131 @@ function terminateTrackedWorkerProcessTree(pid) {
             return result.status === 0;
         }
 
-        const processKill = getMainDep('processKill', process.kill.bind(process));
-        try {
-            spawnSyncFn('pkill', ['-TERM', '-P', String(parsedPid)], {
-                shell: false,
-                encoding: 'utf8'
-            });
-            processKill(parsedPid, 'SIGTERM');
-            return true;
-        } catch (error) {
-            if (error && error.code === 'ESRCH') {
-                return false;
-            }
-            throw error;
-        }
+        return signalProcessGroupOrPid(parsedPid, opts.force ? 'SIGKILL' : 'SIGTERM');
     });
 
-    return terminateTrackedWorkerProcessTreeFn(pid);
+    return terminateTrackedWorkerProcessTreeFn(pid, { force });
+}
+
+function clearStopEscalationTimer(proc) {
+    if (proc && proc._stopEscalationTimer) {
+        clearTimeout(proc._stopEscalationTimer);
+        proc._stopEscalationTimer = null;
+    }
+}
+
+function stopOrganizerProcessGracefully(proc, reason, { immediateForceOnWin = false } = {}) {
+    if (!proc) {
+        return;
+    }
+
+    // Carry the flag on the process object so back-to-back runs can't cross-contaminate.
+    proc._intentionallyStopped = true;
+    clearStopEscalationTimer(proc);
+
+    const pid = Number(proc.pid);
+    const hasPid = Number.isInteger(pid) && pid > 0;
+
+    if (hasPid) {
+        updateTrackedWorkerState(pid, {
+            stopRequested: true,
+            stopReason: reason,
+            stopRequestedAt: new Date().toISOString()
+        });
+    }
+
+    if (process.platform === 'win32') {
+        let stopFileWritten = false;
+        const stopDir = proc._sessionOutputDir || currentValidatedOutputDir;
+        if (stopDir && typeof stopDir === 'string') {
+            try {
+                const stopFile = path.join(stopDir, STOP_REQUEST_FILENAME);
+                if (isPathInsideDir(stopFile, stopDir)) {
+                    fs.writeFileSync(stopFile, '', 'utf8');
+                    stopFileWritten = true;
+                }
+            } catch (err) {
+                console.warn('[Stop] Could not write Windows stop request file:', err.message);
+            }
+        }
+
+        if (immediateForceOnWin || !stopFileWritten) {
+            if (hasPid) {
+                try {
+                    terminateTrackedWorkerProcessTree(pid, { force: true });
+                } catch (err) {
+                    console.warn('[Stop] Windows force kill failed:', err.message);
+                    try { proc.kill(); } catch { /* best effort */ }
+                }
+            } else if (typeof proc.kill === 'function') {
+                try { proc.kill(); } catch { /* best effort */ }
+            }
+            return;
+        }
+
+        const timer = setTimeout(() => {
+            proc._stopEscalationTimer = null;
+            if (organizerProcess !== proc || proc.exitCode !== null) {
+                return;
+            }
+            if (hasPid) {
+                try {
+                    terminateTrackedWorkerProcessTree(pid, { force: true });
+                } catch (err) {
+                    console.warn('[Stop] Windows escalated taskkill failed:', err.message);
+                    try { proc.kill(); } catch { /* best effort */ }
+                }
+            } else if (typeof proc.kill === 'function') {
+                try { proc.kill(); } catch { /* best effort */ }
+            }
+        }, STOP_GRACE_WIN_MS);
+        if (typeof timer.unref === 'function') {
+            timer.unref();
+        }
+        proc._stopEscalationTimer = timer;
+        return;
+    }
+
+    // macOS / Linux: send SIGTERM to detached process group, escalate to SIGKILL after grace period
+    if (hasPid) {
+        try {
+            terminateTrackedWorkerProcessTree(pid, { force: false });
+        } catch (error) {
+            console.warn('[Stop] Failed to SIGTERM process group:', error.message);
+            try {
+                proc.kill('SIGTERM');
+            } catch {
+                // Best-effort fallback
+            }
+        }
+    } else if (typeof proc.kill === 'function') {
+        try {
+            proc.kill('SIGTERM');
+        } catch {
+            // Best-effort cleanup
+        }
+    }
+
+    const timer = setTimeout(() => {
+        proc._stopEscalationTimer = null;
+        if (organizerProcess !== proc || proc.exitCode !== null) {
+            return;
+        }
+        if (hasPid) {
+            try {
+                terminateTrackedWorkerProcessTree(pid, { force: true });
+            } catch (err) {
+                console.warn('[Stop] Escalated SIGKILL failed:', err.message);
+                try { proc.kill('SIGKILL'); } catch { /* best effort */ }
+            }
+        } else if (typeof proc.kill === 'function') {
+            try { proc.kill('SIGKILL'); } catch { /* best effort */ }
+        }
+    }, STOP_GRACE_POSIX_MS);
+    if (typeof timer.unref === 'function') {
+        timer.unref();
+    }
+    proc._stopEscalationTimer = timer;
 }
 
 function persistTrackedWorkerForProcess(proc, organizer, extra = {}) {
@@ -388,36 +567,7 @@ function requestOrganizerShutdown(reason) {
     if (!activeProc) {
         return;
     }
-
-    // Carry the flag on the process object so back-to-back runs can't cross-contaminate.
-    activeProc._intentionallyStopped = true;
-
-    const pid = Number(activeProc.pid);
-    if (Number.isInteger(pid) && pid > 0) {
-        updateTrackedWorkerState(pid, {
-            shutdownRequested: true,
-            shutdownReason: reason,
-            shutdownRequestedAt: new Date().toISOString()
-        });
-        try {
-            terminateTrackedWorkerProcessTree(pid);
-        } catch (error) {
-            console.warn('[Cleanup] Failed to terminate active organizer during shutdown:', error.message);
-            try {
-                activeProc.kill('SIGTERM');
-            } catch {
-                // Best-effort fallback when pid tree termination fails.
-            }
-        }
-    } else if (typeof activeProc.kill === 'function') {
-        try {
-            activeProc.kill('SIGTERM');
-        } catch {
-            // Best-effort cleanup.
-        }
-    }
-
-    clearOrganizerProcess(activeProc);
+    stopOrganizerProcessGracefully(activeProc, reason, { immediateForceOnWin: true });
 }
 
 // Security: Normalize renderer document URLs for strict trust checks across dev + packaged builds.
@@ -510,15 +660,18 @@ function validateSender(event) {
 
     const senderFrame = event.senderFrame;
     const mainFrame = event.sender.mainFrame;
+    const senderProcessId = Number(senderFrame?.processId);
+    const mainProcessId = Number(mainFrame?.processId);
     const senderRoutingId = Number(senderFrame?.routingId);
     const mainRoutingId = Number(mainFrame?.routingId);
-    const senderTreeNodeId = Number(senderFrame?.frameTreeNodeId);
-    const mainTreeNodeId = Number(mainFrame?.frameTreeNodeId);
-    const hasRoutingIds = Number.isFinite(senderRoutingId) && Number.isFinite(mainRoutingId);
-    const hasTreeNodeIds = Number.isFinite(senderTreeNodeId) && Number.isFinite(mainTreeNodeId);
-    const isMainFrameSender = hasRoutingIds
-        ? senderRoutingId === mainRoutingId
-        : (hasTreeNodeIds ? senderTreeNodeId === mainTreeNodeId : senderFrame === mainFrame);
+    const hasProcessAndRoutingIds =
+        Number.isFinite(senderProcessId) &&
+        Number.isFinite(mainProcessId) &&
+        Number.isFinite(senderRoutingId) &&
+        Number.isFinite(mainRoutingId);
+    const isMainFrameSender = hasProcessAndRoutingIds
+        ? (senderProcessId === mainProcessId && senderRoutingId === mainRoutingId)
+        : (senderFrame === mainFrame);
 
     if (!senderFrame || !mainFrame || !isMainFrameSender) {
         logRejectedIpc('non-main-frame sender', event);
@@ -527,7 +680,7 @@ function validateSender(event) {
 
     const senderUrl = senderFrame.url || event.sender?.getURL?.() || '';
     const senderKey = normalizeRendererDocumentKey(senderUrl);
-    const trustedKey = getTrustedRendererDocumentKey() || normalizeRendererDocumentKey(currentMainWindowUrl());
+    const trustedKey = getTrustedRendererDocumentKey();
     if (!senderKey || !trustedKey || senderKey !== trustedKey) {
         logRejectedIpc('untrusted frame URL', event);
         return false;
@@ -536,7 +689,7 @@ function validateSender(event) {
 }
 
 function isMainTestMode() {
-    return process.env.DATEBACK_TEST_MODE === '1' || process.env.NODE_ENV === 'test';
+    return !app.isPackaged && (process.env.DATEBACK_TEST_MODE === '1' || process.env.NODE_ENV === 'test');
 }
 
 function getMainTestOverride(name) {
@@ -565,9 +718,13 @@ function spawnProcess(command, args, options) {
 
 // Security: Ensure path is inside allowed directory (prevent path traversal)
 function isPathInsideDir(filePath, allowedDir) {
-    const canonicalFile = getCanonicalPath(filePath);
-    const canonicalDir = getCanonicalPath(allowedDir);
-    return canonicalFile.startsWith(canonicalDir + path.sep) || canonicalFile === canonicalDir;
+    const canonicalFile = normalizePathForCompare(getCanonicalPath(filePath));
+    const canonicalDir = normalizePathForCompare(getCanonicalPath(allowedDir));
+    if (!canonicalFile || !canonicalDir) {
+        return false;
+    }
+    const dirWithSep = canonicalDir.endsWith(path.sep) ? canonicalDir : canonicalDir + path.sep;
+    return canonicalFile === canonicalDir || canonicalFile.startsWith(dirWithSep);
 }
 
 function normalizeFolderSelectionPurpose(rawPurpose) {
@@ -601,14 +758,33 @@ function getAllApprovedDirectorySets() {
 
 function approveDirectoryForPurpose(canonicalPath, rawPurpose) {
     const purpose = normalizeFolderSelectionPurpose(rawPurpose);
-    getApprovedDirectorySetForPurpose(purpose).add(canonicalPath);
+    getApprovedDirectorySetForPurpose(purpose).add(normalizePathForCompare(canonicalPath));
+}
+
+function approveRevealOnlyDirectory(dirPath) {
+    try {
+        const canonical = getCanonicalPath(dirPath);
+        approvedRevealOnlyDirs.add(normalizePathForCompare(canonical));
+    } catch {
+        // Ignore invalid paths
+    }
+}
+
+function approveDiscoveryReadDirectory(dirPath) {
+    try {
+        const canonical = getCanonicalPath(dirPath);
+        approvedDiscoveryReadDirs.add(normalizePathForCompare(canonical));
+        approvedRevealOnlyDirs.add(normalizePathForCompare(canonical));
+    } catch {
+        // Ignore invalid paths
+    }
 }
 
 function approveZipFile(zipPath) {
     try {
         const canonicalZipPath = getCanonicalPath(zipPath);
         if (canonicalZipPath.toLowerCase().endsWith('.zip')) {
-            approvedZipFiles.add(canonicalZipPath);
+            approvedZipFiles.add(normalizePathForCompare(canonicalZipPath));
         }
     } catch {
         // Ignore invalid picker results; later validation will reject them.
@@ -616,8 +792,13 @@ function approveZipFile(zipPath) {
 }
 
 function isCanonicalInsideHome(canonicalPath) {
-    const canonicalHome = getCanonicalPath(app.getPath('home'));
-    return canonicalPath === canonicalHome || canonicalPath.startsWith(canonicalHome + path.sep);
+    const canonicalHome = normalizePathForCompare(getCanonicalPath(app.getPath('home')));
+    const normalizedPath = normalizePathForCompare(canonicalPath);
+    if (!canonicalHome || !normalizedPath) {
+        return false;
+    }
+    const homeWithSep = canonicalHome.endsWith(path.sep) ? canonicalHome : canonicalHome + path.sep;
+    return normalizedPath === canonicalHome || normalizedPath.startsWith(homeWithSep);
 }
 
 function isCanonicalInsideApprovedDirectory(canonicalPath) {
@@ -626,23 +807,37 @@ function isCanonicalInsideApprovedDirectory(canonicalPath) {
     ));
 }
 
+function isCanonicalInsideApprovedDiscoveryDir(canonicalPath) {
+    return Array.from(approvedDiscoveryReadDirs).some(
+        approvedRoot => isPathInsideDir(canonicalPath, approvedRoot)
+    );
+}
+
 function authorizeReadPath(canonicalPath, { allowApprovedZip = false, error }) {
-    if (isCanonicalInsideHome(canonicalPath) || isCanonicalInsideApprovedDirectory(canonicalPath)) {
+    if (
+        isCanonicalInsideHome(canonicalPath) ||
+        isCanonicalInsideApprovedDirectory(canonicalPath) ||
+        isCanonicalInsideApprovedDiscoveryDir(canonicalPath)
+    ) {
         return { success: true };
     }
-    if (allowApprovedZip && approvedZipFiles.has(canonicalPath)) {
+    if (allowApprovedZip && isNormalizedPathInSet(approvedZipFiles, canonicalPath)) {
         return { success: true };
     }
     return { success: false, error };
 }
 
-function findNearestExistingPath(pathToCheck) {
-    let checkPath = pathToCheck;
-    while (checkPath && checkPath !== '/' && !fs.existsSync(checkPath)) {
-        checkPath = path.dirname(checkPath);
+function findNearestExistingPath(pathToCheck, fsExistsSync = fs.existsSync) {
+    if (typeof pathToCheck !== 'string' || !pathToCheck.trim()) {
+        throw new Error('Path is required');
     }
-    if (!checkPath || checkPath === '') {
-        checkPath = '/';
+    let checkPath = pathToCheck;
+    while (!fsExistsSync(checkPath)) {
+        const parent = path.dirname(checkPath);
+        if (!parent || parent === checkPath) {
+            throw new Error(`Path root does not exist: ${checkPath}`);
+        }
+        checkPath = parent;
     }
     return checkPath;
 }
@@ -668,7 +863,7 @@ function ensureCanonicalWritableDirectory(dirPath, label = 'Directory') {
     if (!dirPath || typeof dirPath !== 'string') {
         throw new Error(`${label} path is required`);
     }
-    if (dirPath.includes('\0') || dirPath.includes('\n')) {
+    if (dirPath.includes('\0') || dirPath.includes('\n') || dirPath.includes('\r')) {
         throw new Error(`${label} contains invalid characters`);
     }
 
@@ -690,7 +885,7 @@ function ensureCanonicalWritableDirectory(dirPath, label = 'Directory') {
         fs.mkdirSync(canonical, { recursive: true, mode: 0o700 });
     }
 
-    canonical = fs.realpathSync(canonical);
+    canonical = realpathSyncNative(canonical);
     const stat = fs.lstatSync(canonical);
     if (!stat.isDirectory()) {
         throw new Error(`${label} path is not a directory`);
@@ -714,12 +909,15 @@ function requireApprovedWritableDirectory(dirPath, label, approvedSet, approvalE
     }
 
     const canonicalCandidate = getCanonicalPath(normalizedPath);
-    if (!approvedSet.has(canonicalCandidate)) {
+    if (!isNormalizedPathInSet(approvedSet, canonicalCandidate)) {
         throw new Error(approvalError);
     }
 
     const canonicalWritable = ensureCanonicalWritableDirectory(normalizedPath, label);
-    if (canonicalWritable !== canonicalCandidate && !approvedSet.has(canonicalWritable)) {
+    if (
+        normalizePathForCompare(canonicalWritable) !== normalizePathForCompare(canonicalCandidate) &&
+        !isNormalizedPathInSet(approvedSet, canonicalWritable)
+    ) {
         throw new Error(`${label} validation changed after creation. Please choose it again with the folder picker.`);
     }
     return canonicalWritable;
@@ -746,13 +944,17 @@ function authorizeOutputDirForOperation(canonicalOutputDir, options = {}) {
         return { success: false, response: { success: false, error: sensitiveRootError } };
     }
 
+    const normalizedCanonical = normalizePathForCompare(canonicalOutputDir);
     const canonicalDefault = allowDefaultSubpath ? getCanonicalDefaultOutputDir() : null;
-    const isDefault = !!canonicalDefault && (
-        canonicalOutputDir === canonicalDefault ||
-        canonicalOutputDir.startsWith(canonicalDefault + path.sep)
+    const normalizedDefault = canonicalDefault ? normalizePathForCompare(canonicalDefault) : null;
+    const isDefault = !!normalizedDefault && (
+        normalizedCanonical === normalizedDefault ||
+        normalizedCanonical.startsWith(normalizedDefault + path.sep)
     );
-    const isUserApproved = allowApprovedExact && approvedOutputDirs.has(canonicalOutputDir);
-    const isCurrentSession = allowCurrentSessionExact && currentValidatedOutputDir && canonicalOutputDir === currentValidatedOutputDir;
+    const isUserApproved = allowApprovedExact && isNormalizedPathInSet(approvedOutputDirs, canonicalOutputDir);
+    const isCurrentSession = allowCurrentSessionExact && currentValidatedOutputDir && (
+        normalizedCanonical === normalizePathForCompare(currentValidatedOutputDir)
+    );
 
     if (!isDefault && !isUserApproved && !isCurrentSession) {
         if (unapprovedLogPrefix) {
@@ -769,7 +971,8 @@ function authorizeOpenFolderTarget(canonicalPath) {
         (currentValidatedOutputDir && isPathInsideDir(canonicalPath, currentValidatedOutputDir)) ||
         getAllApprovedDirectorySets().some((approvedSet) => (
             Array.from(approvedSet).some(approvedRoot => isPathInsideDir(canonicalPath, approvedRoot))
-        ))
+        )) ||
+        isNormalizedPathInSet(approvedRevealOnlyDirs, canonicalPath)
     );
 }
 
@@ -791,7 +994,14 @@ function authorizeCanonicalOutputDir(canonicalOutputDir, options) {
     return { success: true };
 }
 
-function parseJsonFile(filePath) {
+function parseJsonFile(filePath, maxBytes = MAX_MANIFEST_BYTES) {
+    const stat = fs.lstatSync(filePath);
+    if (!stat.isFile() || stat.isSymbolicLink()) {
+        throw new Error('Manifest must be a regular file (symlinks are not allowed)');
+    }
+    if (stat.size > maxBytes) {
+        throw new Error('Manifest file exceeds maximum allowed size');
+    }
     return JSON.parse(fs.readFileSync(filePath, 'utf8'));
 }
 
@@ -814,7 +1024,7 @@ function loadParentOwnedManifest(parentManifestPath, canonicalOutputDir) {
     try {
         const manifest = parseJsonFile(parentManifestPath);
         const manifestOutputDir = canonicalizeManifestOutputDir(manifest?.output_dir);
-        if (!manifestOutputDir || manifestOutputDir !== canonicalOutputDir) {
+        if (!manifestOutputDir || normalizePathForCompare(manifestOutputDir) !== normalizePathForCompare(canonicalOutputDir)) {
             return { owned: false, legacy: path.basename(parentManifestPath) === '.batch_progress', manifest: null, error: null };
         }
         return {
@@ -967,9 +1177,10 @@ async function resolveAndValidateAutoUploadOptions(
 ) {
     const autoUploadEnabled = !!autoUpload;
     const normalizedUploadMode = uploadMode === 'move' ? 'move' : 'copy';
-    const resolvedCacheGb = Number.isFinite(Number(cacheGb)) ? Number(cacheGb) : DEFAULT_CACHE_GB;
-    const resolvedCacheLowGb = Number.isFinite(Number(cacheLowGb)) ? Number(cacheLowGb) : DEFAULT_CACHE_LOW_GB;
-    const resolvedMaxUploadRetries = Number.isFinite(Number(maxUploadRetries)) ? Number(maxUploadRetries) : DEFAULT_MAX_UPLOAD_RETRIES;
+    const hasExplicitValue = (val) => val !== null && val !== undefined && !(typeof val === 'string' && val.trim() === '');
+    const resolvedCacheGb = hasExplicitValue(cacheGb) ? Number(cacheGb) : DEFAULT_CACHE_GB;
+    const resolvedCacheLowGb = hasExplicitValue(cacheLowGb) ? Number(cacheLowGb) : DEFAULT_CACHE_LOW_GB;
+    const resolvedMaxUploadRetries = hasExplicitValue(maxUploadRetries) ? Number(maxUploadRetries) : DEFAULT_MAX_UPLOAD_RETRIES;
     const providedStagingDir = typeof stagingDir === 'string' && stagingDir.trim().length > 0;
 
     let canonicalDestinationDir = null;
@@ -979,14 +1190,14 @@ async function resolveAndValidateAutoUploadOptions(
         if (!destinationDir || typeof destinationDir !== 'string' || destinationDir.trim().length === 0) {
             return { success: false, response: { success: false, error: 'Destination directory is required when Auto Upload is enabled.' } };
         }
-        if (resolvedCacheGb <= 0) {
+        if (!Number.isFinite(resolvedCacheGb) || resolvedCacheGb <= 0) {
             return { success: false, response: { success: false, error: 'Cache GB must be greater than 0.' } };
         }
-        if (resolvedCacheLowGb < 0 || resolvedCacheLowGb > resolvedCacheGb) {
+        if (!Number.isFinite(resolvedCacheLowGb) || resolvedCacheLowGb < 0 || resolvedCacheLowGb > resolvedCacheGb) {
             return { success: false, response: { success: false, error: 'Cache Low GB must be between 0 and Cache GB.' } };
         }
-        if (isRetry && resolvedMaxUploadRetries <= 0) {
-            return { success: false, response: { success: false, error: 'Max upload retries must be greater than 0.' } };
+        if (isRetry && (!Number.isInteger(resolvedMaxUploadRetries) || resolvedMaxUploadRetries <= 0)) {
+            return { success: false, response: { success: false, error: 'Max upload retries must be a positive integer.' } };
         }
 
         try {
@@ -1248,30 +1459,56 @@ function prepareRetryOrganizerRun({
     return { organizer, processEnv };
 }
 
-function buildOrganizerProcessEnv(ffmpegPath) {
+function buildOrganizerProcessEnv(ffmpegPath, envSource = process.env, platform = process.platform) {
     const processEnv = {};
-    const copyIfPresent = (name) => {
-        if (typeof process.env[name] === 'string') {
-            processEnv[name] = process.env[name];
-        }
-    };
+    const entries = Object.entries(envSource || {});
 
-    for (const name of ['PATH', 'Path', 'HOME', 'TMPDIR', 'TEMP', 'TMP', 'LANG']) {
-        copyIfPresent(name);
+    // Preserve a single PATH key (Windows env objects can contain both PATH and Path)
+    const pathEntry = entries.find(([k, v]) => typeof v === 'string' && k.toLowerCase() === 'path');
+    if (pathEntry) {
+        processEnv.PATH = pathEntry[1];
     }
 
-    for (const [name, value] of Object.entries(process.env)) {
+    const commonAllowlist = new Set(['HOME', 'TMPDIR', 'TEMP', 'TMP', 'LANG']);
+    const windowsAllowlist = new Set([
+        'SYSTEMROOT',
+        'WINDIR',
+        'COMSPEC',
+        'USERPROFILE',
+        'HOMEDRIVE',
+        'HOMEPATH',
+        'APPDATA',
+        'LOCALAPPDATA',
+        'SYSTEMDRIVE',
+        'PATHEXT',
+        'NUMBER_OF_PROCESSORS',
+        'PROCESSOR_ARCHITECTURE'
+    ]);
+
+    const seenKeysLower = new Set(['path']);
+
+    for (const [name, value] of entries) {
         if (typeof value !== 'string') {
             continue;
         }
-        if (
-            name === 'LC_ALL'
-            || name.startsWith('LC_')
-            || name === 'DATEBACK_LOG_DIR'
-            || name.startsWith('DATEBACK_LOG_')
-            || name.startsWith('DATEBACK_DEBUG')
-        ) {
+        const upper = name.toUpperCase();
+        const lower = name.toLowerCase();
+        if (seenKeysLower.has(lower)) {
+            continue;
+        }
+
+        const isAllowedCommon = commonAllowlist.has(name) || (platform === 'win32' && commonAllowlist.has(upper));
+        const isAllowedWindows = platform === 'win32' && windowsAllowlist.has(upper);
+        const isAllowedDynamic =
+            name === 'LC_ALL' ||
+            name.startsWith('LC_') ||
+            name === 'DATEBACK_LOG_DIR' ||
+            name.startsWith('DATEBACK_LOG_') ||
+            name.startsWith('DATEBACK_DEBUG');
+
+        if (isAllowedCommon || isAllowedWindows || isAllowedDynamic) {
             processEnv[name] = value;
+            seenKeysLower.add(lower);
         }
     }
 
@@ -1279,113 +1516,37 @@ function buildOrganizerProcessEnv(ffmpegPath) {
     return processEnv;
 }
 
-function validateZipArchive(canonicalZipPath) {
+function checkRegularNonSymlinkZipFile(rawPath) {
+    const resolvedPath = path.resolve(rawPath);
+    const fsLstatSync = getMainDep('fsLstatSync', fs.lstatSync.bind(fs));
+    const fsRealpathSync = getMainDep('fsRealpathSync', realpathSyncNative);
+
+    const zipStat = fsLstatSync(resolvedPath);
+    if (!zipStat.isFile() || zipStat.isSymbolicLink()) {
+        return { ok: false, error: 'ZIP path must be a regular file (symlinks are blocked).' };
+    }
+
+    const realPath = fsRealpathSync(resolvedPath);
+    if (normalizePathForCompare(realPath) !== normalizePathForCompare(resolvedPath)) {
+        return { ok: false, error: 'ZIP path cannot reside inside a symlinked directory.' };
+    }
+
+    return { ok: true, canonicalZipPath: realPath };
+}
+
+async function validateZipArchive(rawOrCanonicalZipPath) {
     try {
-        if (!canonicalZipPath.toLowerCase().endsWith('.zip')) {
+        if (!rawOrCanonicalZipPath.toLowerCase().endsWith('.zip')) {
             return { found: false, error: 'Selected file is not a ZIP archive.', count: 0 };
         }
 
-        const fsLstatSync = getMainDep('fsLstatSync', fs.lstatSync.bind(fs));
-        const zipStat = fsLstatSync(canonicalZipPath);
-        if (!zipStat.isFile() || zipStat.isSymbolicLink()) {
-            return { found: false, error: 'ZIP path must be a regular file (symlinks are blocked).', count: 0 };
+        const fileCheck = checkRegularNonSymlinkZipFile(rawOrCanonicalZipPath);
+        if (!fileCheck.ok) {
+            return { found: false, error: fileCheck.error, count: 0 };
         }
 
-        const AdmZipCtor = getMainDep('AdmZip', AdmZip);
-        const zip = new AdmZipCtor(canonicalZipPath);
-        const zipEntries = zip.getEntries();
-
-        // ZIP BOMB PROTECTION
-        const MAX_ENTRY_SIZE = 500 * 1024 * 1024;  // 500MB per file
-        const MAX_TOTAL_SIZE = 50 * 1024 * 1024 * 1024;  // 50GB total uncompressed
-
-        // Check entry count
-        if (zipEntries.length > MAX_ZIP_ENTRIES) {
-            return {
-                found: false,
-                error: `ZIP contains too many files (${zipEntries.length.toLocaleString()}). Maximum allowed: 100,000 files.`,
-                count: 0
-            };
-        }
-
-        // Check individual file sizes and total size
-        let totalSize = 0;
-        for (const entry of zipEntries) {
-            const size = entry.header.size;
-            if (size > MAX_ENTRY_SIZE) {
-                return {
-                    found: false,
-                    error: `ZIP contains file larger than 500MB: ${entry.entryName}`,
-                    count: 0
-                };
-            }
-            totalSize += size;
-        }
-
-        if (totalSize > MAX_TOTAL_SIZE) {
-            const sizeGB = (totalSize / (1024 * 1024 * 1024)).toFixed(2);
-            return {
-                found: false,
-                error: `ZIP total uncompressed size (${sizeGB}GB) exceeds 50GB limit.`,
-                count: 0
-            };
-        }
-
-        // PATH TRAVERSAL PROTECTION (Zip Slip)
-        for (const entry of zipEntries) {
-            const normalized = path.normalize(entry.entryName);
-
-            // Block path traversal attempts
-            if (normalized.includes('..') || path.isAbsolute(normalized)) {
-                return {
-                    found: false,
-                    error: 'ZIP contains invalid file paths (path traversal detected). Please use a legitimate Snapchat export.',
-                    count: 0
-                };
-            }
-
-            // Block dangerous hidden files
-            const basename = path.basename(normalized);
-            if (basename.match(/^\.(bash|zsh|ssh|gnupg|git)/)) {
-                return {
-                    found: false,
-                    error: 'ZIP contains potentially dangerous system files.',
-                    count: 0
-                };
-            }
-        }
-
-        const jsonEntry = zipEntries.find(entry => entry.entryName.endsWith('memories_history.json'));
-
-        let count = 0;
-        if (jsonEntry) {
-            // GHSA-xcpc-8h2w-3j85: adm-zip's entry.getData() does
-            // Buffer.alloc(declaredSize) with no upper bound, straight from
-            // the (attacker-controlled) central-directory header. The
-            // MAX_ENTRY_SIZE check above already limits every entry to
-            // 500MB, but memories_history.json never needs to be anywhere
-            // near that large (matches MAX_JSON_BYTES in
-            // python/zip_safety.py) -- checked before getData() is called.
-            const MAX_JSON_ENTRY_SIZE = 100 * 1024 * 1024; // 100MB
-            if (jsonEntry.header.size > MAX_JSON_ENTRY_SIZE) {
-                return {
-                    found: false,
-                    error: 'ZIP contains a memories_history.json entry that is too large to be a legitimate Snapchat export.',
-                    count: 0
-                };
-            }
-            try {
-                const jsonText = jsonEntry.getData().toString('utf8');
-                const jsonData = JSON.parse(jsonText);
-                if (jsonData['Saved Media']) {
-                    count = jsonData['Saved Media'].length;
-                }
-            } catch (e) {
-                console.error('Error parsing JSON:', e);
-            }
-        }
-
-        return { found: !!jsonEntry, count };
+        const inspectZipArchiveFn = getMainDep('inspectZipArchive', inspectZipArchive);
+        return await inspectZipArchiveFn(fileCheck.canonicalZipPath);
     } catch (error) {
         return { found: false, error: error.message, count: 0 };
     }
@@ -1393,13 +1554,27 @@ function validateZipArchive(canonicalZipPath) {
 
 function validateZipPathForProcessing(zipPath) {
     let normalizedZipPath;
-    let canonicalZipPath;
 
     try {
         normalizedZipPath = sanitizePathInput(zipPath, 'ZIP path');
-        canonicalZipPath = getCanonicalPath(normalizedZipPath);
     } catch (error) {
         return { success: false, response: { success: false, error: error.message } };
+    }
+
+    const resolvedZipPath = path.resolve(normalizedZipPath);
+    let canonicalZipPath;
+    try {
+        // Lstat the raw resolved path BEFORE canonicalizing so symlinks and symlinked parents are caught.
+        const zipStat = fs.lstatSync(resolvedZipPath);
+        if (!zipStat.isFile() || zipStat.isSymbolicLink()) {
+            return { success: false, response: { success: false, error: 'ZIP path must be a regular file, not a symlink' } };
+        }
+        canonicalZipPath = realpathSyncNative(resolvedZipPath);
+        if (normalizePathForCompare(canonicalZipPath) !== normalizePathForCompare(resolvedZipPath)) {
+            return { success: false, response: { success: false, error: 'ZIP path cannot reside inside a symlinked directory' } };
+        }
+    } catch (e) {
+        return { success: false, response: { success: false, error: `Cannot access ZIP file: ${e.message}` } };
     }
 
     const authorization = authorizeReadPath(canonicalZipPath, {
@@ -1417,19 +1592,6 @@ function validateZipPathForProcessing(zipPath) {
         };
     }
 
-    try {
-        const zipStat = fs.lstatSync(normalizedZipPath);
-        if (!zipStat.isFile() || zipStat.isSymbolicLink()) {
-            return { success: false, response: { success: false, error: 'ZIP path must be a regular file, not a symlink' } };
-        }
-        const realZipPath = fs.realpathSync(normalizedZipPath);
-        if (realZipPath !== canonicalZipPath) {
-            return { success: false, response: { success: false, error: 'ZIP path changed during validation' } };
-        }
-    } catch (e) {
-        return { success: false, response: { success: false, error: `Cannot access ZIP file: ${e.message}` } };
-    }
-
     return { success: true, canonicalZipPath };
 }
 
@@ -1441,15 +1603,19 @@ ipcMain.handle('validate-zip', async (event, zipPath) => {
 
     try {
         const normalizedZipPath = sanitizePathInput(zipPath, 'ZIP path');
-        const canonicalZipPath = getCanonicalPath(normalizedZipPath);
-        const authorization = authorizeReadPath(canonicalZipPath, {
+        if (!normalizedZipPath.toLowerCase().endsWith('.zip')) {
+            return { found: false, error: 'Selected file is not a ZIP archive.', count: 0 };
+        }
+        const resolvedZipPath = path.resolve(normalizedZipPath);
+        const canonicalCandidate = getCanonicalPath(resolvedZipPath);
+        const authorization = authorizeReadPath(canonicalCandidate, {
             allowApprovedZip: true,
             error: 'ZIP path is outside approved locations. Please choose it with the file picker.'
         });
         if (!authorization.success) {
             return { found: false, error: authorization.error, count: 0 };
         }
-        return validateZipArchive(canonicalZipPath);
+        return await validateZipArchive(resolvedZipPath);
     } catch (error) {
         return { found: false, error: error.message, count: 0 };
     }
@@ -1513,7 +1679,7 @@ function createMenu() {
                 {
                     label: 'About DateBack',
                     click: () => {
-                        dialog.showMessageBox(mainWindow, {
+                        dialog.showMessageBox(getDialogParentWindow(), {
                             type: 'info',
                             title: 'About DateBack',
                             message: 'DateBack',
@@ -1585,7 +1751,7 @@ Free for personal, non-commercial use. All rights reserved.`,
                             }
 
                             const filename = supportLogs.getDefaultZipFilename();
-                            const result = await dialog.showSaveDialog(mainWindow, {
+                            const result = await dialog.showSaveDialog(getDialogParentWindow(), {
                                 title: 'Export Support Logs',
                                 defaultPath: path.join(app.getPath('desktop'), filename),
                                 filters: [{ name: 'ZIP Files', extensions: ['zip'] }]
@@ -1616,9 +1782,16 @@ Free for personal, non-commercial use. All rights reserved.`,
                 },
                 {
                     label: 'Reveal Logs Folder',
-                    click: () => {
+                    click: async () => {
                         if (logger) {
-                            shell.openPath(logger.getLogDirectory());
+                            try {
+                                const openErr = await shell.openPath(logger.getLogDirectory());
+                                if (openErr) {
+                                    logger.warn('Failed to reveal logs folder', { error: openErr });
+                                }
+                            } catch (err) {
+                                logger.warn('Failed to reveal logs folder', { error: err?.message || String(err) });
+                            }
                         } else {
                             dialog.showErrorBox('Not Ready', 'Logging system not initialized');
                         }
@@ -1655,7 +1828,7 @@ Free for personal, non-commercial use. All rights reserved.`,
 Full license details are included in the LICENSE file 
 bundled with this application.`;
 
-                        dialog.showMessageBox(mainWindow, {
+                        dialog.showMessageBox(getDialogParentWindow(), {
                             type: 'info',
                             title: 'Third-Party Licenses',
                             message: 'Third-Party Licenses',
@@ -1721,8 +1894,8 @@ function cleanupOrphanedProcesses() {
         });
 
         const terminated = terminateTrackedWorkerProcessTree(trackedPid);
+        clearTrackedWorkerState(trackedPid);
         if (terminated === false) {
-            clearTrackedWorkerState(trackedPid);
             console.log(`[Cleanup] Tracked worker pid=${trackedPid} was already gone.`);
             return;
         }
@@ -1734,8 +1907,11 @@ function cleanupOrphanedProcesses() {
 }
 
 function resolveOrganizerCommand(isDev, baseArgs = []) {
+    const archSubdir = process.platform === 'win32'
+        ? 'win-x64'
+        : `mac-${process.arch === 'arm64' ? 'arm64' : 'x64'}`;
     const binDir = isDev
-        ? path.join(__dirname, 'assets', 'bin')
+        ? path.join(__dirname, 'assets', 'bin', archSubdir)
         : path.join(process.resourcesPath, 'bin');
     const ext = process.platform === 'win32' ? '.exe' : '';
     const binaryPath = path.join(binDir, `memory-organizer${ext}`);
@@ -1771,37 +1947,50 @@ function runOrganizerSubprocess({ organizer, env, mode, sessionOutputDir = null 
 
         let proc;
         const previousValidatedOutputDir = currentValidatedOutputDir;
+        const spawnOptions = mode === 'start'
+            ? {
+                stdio: ['pipe', 'pipe', 'pipe'], // Enable stdin for resume signals
+                env,
+                shell: false,
+                ...(process.platform !== 'win32' ? { detached: true } : {})
+            }
+            : {
+                env,
+                shell: false,
+                ...(process.platform !== 'win32' ? { detached: true } : {})
+            };
+
         if (mode === 'start') {
             try {
-                proc = spawnProcess(organizer.command, organizer.args, {
-                    stdio: ['pipe', 'pipe', 'pipe'], // Enable stdin for resume signals
-                    env,
-                    shell: false
-                });
+                proc = spawnProcess(organizer.command, organizer.args, spawnOptions);
             } catch (err) {
                 if (logger) {
                     logger.error('Python process spawn threw synchronously', { error: err.message, stack: err.stack });
                 }
+                stopSleepPreventionSafely();
                 clearTrackedWorkerState();
                 settle({ success: false, error: `Failed to start processing: ${err.message}` });
                 return;
             }
-            setPythonProcess(proc);
+            proc._sessionOutputDir = (typeof sessionOutputDir === 'string' && sessionOutputDir.trim().length > 0)
+                ? sessionOutputDir
+                : null;
             setOrganizerProcess(proc);
-            if (typeof sessionOutputDir === 'string' && sessionOutputDir.trim().length > 0) {
-                setSessionOutputDir(sessionOutputDir);
+            if (proc._sessionOutputDir) {
+                setSessionOutputDir(proc._sessionOutputDir);
             }
         } else {
             try {
-                proc = spawnProcess(organizer.command, organizer.args, {
-                    env,
-                    shell: false
-                });
+                proc = spawnProcess(organizer.command, organizer.args, spawnOptions);
             } catch (err) {
+                stopSleepPreventionSafely();
                 clearTrackedWorkerState();
                 settle({ success: false, error: err.message });
                 return;
             }
+            proc._sessionOutputDir = (typeof sessionOutputDir === 'string' && sessionOutputDir.trim().length > 0)
+                ? sessionOutputDir
+                : currentValidatedOutputDir;
             setOrganizerProcess(proc);
         }
 
@@ -1837,73 +2026,94 @@ function runOrganizerSubprocess({ organizer, env, mode, sessionOutputDir = null 
             watchdogTimer.unref();
         }
 
-        proc.stdout.on('data', (data) => {
-            lastOrganizerOutputAt = Date.now();
-            stalledEventSent = false;
-            if (mode === 'start') {
-                const lines = data.toString().split('\n').filter(l => l.trim());
+        const handleStdoutLine = (rawLine) => {
+            const line = rawLine.trim();
+            if (!line) {
+                return;
+            }
 
-                // Log sample (first 3 lines only) for debugging - rate limited to avoid queue overflow
+            if (mode === 'start') {
                 const now = Date.now();
-                if (logger && lines.length > 0 && now - lastPythonSampleLogAt > 2000) {
+                if (logger && now - lastPythonSampleLogAt > 2000) {
                     lastPythonSampleLogAt = now;
-                    logger.debug('Python output', { sampleLines: lines.slice(0, 3) });
+                    logger.debug('Python output', { sampleLines: [line] });
                 }
 
-                for (const line of lines) {
-                    if (mainWindow && !mainWindow.isDestroyed()) {
-                        try {
-                            const msg = JSON.parse(line);
-                            if (msg.type === 'disk_full') {
-                                runtimeDiskFull = { ...msg };
+                try {
+                    const msg = JSON.parse(line);
+                    if (msg && typeof msg === 'object') {
+                        if (msg.type === 'disk_full') {
+                            runtimeDiskFull = { ...msg };
+                            if (mainWindow && !mainWindow.isDestroyed()) {
                                 mainWindow.webContents.send('progress-update', msg);
-                                continue;
                             }
-                            if (msg.type === 'error' && msg.errorType === 'DISK_FULL') {
-                                runtimeDiskFull = {
-                                    type: 'disk_full',
-                                    ...(msg.details || {}),
-                                    message: msg.message || msg.details?.message || 'DateBack stopped because the drive ran out of space.'
-                                };
-                                mainWindow.webContents.send('progress-update', runtimeDiskFull);
-                                continue;
-                            }
-                            mainWindow.webContents.send('progress-update', msg);
-                        } catch (e) {
-                            // Regular log line
-                            mainWindow.webContents.send('log-message', line);
+                            return;
                         }
+                        if (msg.type === 'error' && msg.errorType === 'DISK_FULL') {
+                            runtimeDiskFull = {
+                                type: 'disk_full',
+                                ...(msg.details || {}),
+                                message: msg.message || msg.details?.message || 'DateBack stopped because the drive ran out of space.'
+                            };
+                            if (mainWindow && !mainWindow.isDestroyed()) {
+                                mainWindow.webContents.send('progress-update', runtimeDiskFull);
+                            }
+                            return;
+                        }
+                        if (mainWindow && !mainWindow.isDestroyed()) {
+                            mainWindow.webContents.send('progress-update', msg);
+                        }
+                        return;
                     }
+                } catch {
+                    // Regular non-JSON log line
+                }
+
+                if (mainWindow && !mainWindow.isDestroyed()) {
+                    mainWindow.webContents.send('log-message', line);
                 }
                 return;
             }
 
-            const text = data.toString();
-            output += text;
-
-            // Try to parse JSON progress/complete messages
-            for (const line of text.split('\n')) {
-                if (line.trim().startsWith('{')) {
-                    try {
-                        const msg = JSON.parse(line);
+            // Retry mode: parse JSON events and forward progress-update too
+            if (line.startsWith('{')) {
+                try {
+                    const msg = JSON.parse(line);
+                    if (msg && typeof msg === 'object') {
                         if (msg.type === 'complete' && msg.stats) {
                             stats = msg.stats;
                         }
-                    } catch (e) { }
+                        if (mainWindow && !mainWindow.isDestroyed()) {
+                            mainWindow.webContents.send('progress-update', msg);
+                        }
+                        return;
+                    }
+                } catch {
+                    // Fall through as plain log text
                 }
             }
 
             if (mainWindow && !mainWindow.isDestroyed()) {
-                mainWindow.webContents.send('log-message', text);
+                mainWindow.webContents.send('log-message', line);
             }
+        };
+
+        const stdoutLineBuffer = createLineBuffer(handleStdoutLine);
+
+        proc.stdout.on('data', (data) => {
+            lastOrganizerOutputAt = Date.now();
+            stalledEventSent = false;
+            if (mode !== 'start') {
+                output = appendTailCapped(output, data.toString());
+            }
+            stdoutLineBuffer.push(data);
         });
 
         proc.stderr.on('data', (data) => {
             lastOrganizerOutputAt = Date.now();
             stalledEventSent = false;
+            const stderrOutput = data.toString();
             if (mode === 'start') {
-                const stderrOutput = data.toString();
-
                 // Log first 500 chars of stderr
                 if (logger) {
                     logger.warn('Python stderr', { output: stderrOutput.substring(0, 500) });
@@ -1915,16 +2125,20 @@ function runOrganizerSubprocess({ organizer, env, mode, sessionOutputDir = null 
                 return;
             }
 
-            output += data.toString();
+            output = appendTailCapped(output, stderrOutput);
             if (mainWindow && !mainWindow.isDestroyed()) {
-                mainWindow.webContents.send('log-message', data.toString());
+                mainWindow.webContents.send('log-message', stderrOutput);
             }
         });
 
         proc.on('close', (code) => {
+            stdoutLineBuffer.flush();
+            clearStopEscalationTimer(proc);
             if (watchdogTimer) {
                 clearInterval(watchdogTimer);
             }
+            stopSleepPreventionSafely();
+
             if (mode === 'start') {
                 // Log exit code
                 if (logger) {
@@ -1940,9 +2154,6 @@ function runOrganizerSubprocess({ organizer, env, mode, sessionOutputDir = null 
                     }
                 }
 
-                // Kill caffeinate when processing ends
-                stopCaffeinateSafely();
-                clearPythonProcess();
                 clearOrganizerProcess(proc);
                 clearTrackedWorkerState(proc.pid);
                 clearSessionOutputDir();
@@ -1967,7 +2178,9 @@ function runOrganizerSubprocess({ organizer, env, mode, sessionOutputDir = null 
 
             clearOrganizerProcess(proc);
             clearTrackedWorkerState(proc.pid);
-            if (code === 0) {
+            if (proc._intentionallyStopped) {
+                settle({ success: true, stopped: true });
+            } else if (code === 0) {
                 settle({ success: true, message: output, stats });
             } else {
                 settle({ success: false, error: output || 'Retry process failed' });
@@ -1975,9 +2188,12 @@ function runOrganizerSubprocess({ organizer, env, mode, sessionOutputDir = null 
         });
 
         proc.on('error', (err) => {
+            clearStopEscalationTimer(proc);
             if (watchdogTimer) {
                 clearInterval(watchdogTimer);
             }
+            stopSleepPreventionSafely();
+
             if (mode === 'start') {
                 // Log spawn error
                 if (logger) {
@@ -1989,7 +2205,6 @@ function runOrganizerSubprocess({ organizer, env, mode, sessionOutputDir = null 
                 if (mainWindow && !mainWindow.isDestroyed()) {
                     mainWindow.webContents.send('log-message', `❌ Fatal Error: ${err.message}`);
                 }
-                clearPythonProcess();
                 clearOrganizerProcess(proc);
                 clearTrackedWorkerState(proc?.pid ?? null);
                 restoreSessionOutputDir(previousValidatedOutputDir);
@@ -2005,7 +2220,12 @@ function runOrganizerSubprocess({ organizer, env, mode, sessionOutputDir = null 
 }
 
 function createWindow() {
-    trustedRendererDocumentKey = null;
+    // Precompute trusted renderer document key BEFORE loading the page so validateSender
+    // never trusts an arbitrary URL prior to did-finish-load.
+    const indexHtmlPath = path.join(__dirname, 'src', 'index.html');
+    trustedRendererDocumentKey = normalizeRendererDocumentKey(pathToFileURL(indexHtmlPath).toString());
+    allowWindowCloseDuringJob = false;
+
     mainWindow = new BrowserWindow({
         width: 900,
         height: 700,
@@ -2027,9 +2247,9 @@ function createWindow() {
 
     // Warn before closing while Python is still running
     mainWindow.on('close', async (event) => {
-        if (isQuitting || !organizerProcess) return;
+        if (isQuitting || allowWindowCloseDuringJob || !organizerProcess) return;
         event.preventDefault();
-        const { response } = await dialog.showMessageBox(mainWindow, {
+        const { response } = await dialog.showMessageBox(getDialogParentWindow(), {
             type: 'warning',
             title: 'Processing in Progress',
             message: 'DateBack is still processing your memories.',
@@ -2039,25 +2259,12 @@ function createWindow() {
             cancelId: 0
         });
         if (response === 1) {
-            isQuitting = true;
+            allowWindowCloseDuringJob = true;
             app.quit();
         }
     });
 
-    mainWindow.webContents.once('did-finish-load', () => {
-        const normalized = normalizeRendererDocumentKey(currentMainWindowUrl());
-        if (normalized) {
-            trustedRendererDocumentKey = normalized;
-            if (SECURITY_DEBUG_ENABLED) {
-                console.log(`[SECURITY] Trusted renderer key: ${trustedRendererDocumentKey}`);
-            }
-        } else if (SECURITY_DEBUG_ENABLED) {
-            console.warn(`[SECURITY] did-finish-load URL is not an allowed renderer document: ${redactUrlForLog(currentMainWindowUrl())}`);
-        }
-    });
-
-    // Security: Prevent navigation to external URLs inside the app
-    mainWindow.webContents.on('will-navigate', (event, url) => {
+    const handleUntrustedNavigation = (event, url) => {
         const trustedKey = getTrustedRendererDocumentKey();
         const targetKey = normalizeRendererDocumentKey(url);
         if (trustedKey && targetKey && targetKey === trustedKey) {
@@ -2081,6 +2288,13 @@ function createWindow() {
         if (!isFileProtocol) {
             openExternalSafely(url);
         }
+    };
+
+    // Security: Prevent navigation and redirects to external URLs inside the app
+    mainWindow.webContents.on('will-navigate', handleUntrustedNavigation);
+    mainWindow.webContents.on('will-redirect', handleUntrustedNavigation);
+    mainWindow.webContents.on('will-attach-webview', (event) => {
+        event.preventDefault();
     });
 
     // Security: Open external links in system browser (using safe helper)
@@ -2101,12 +2315,15 @@ function createWindow() {
     mainWindow.webContents.session.setPermissionRequestHandler((_webContents, _permission, callback) => {
         callback(false);
     });
+    if (typeof mainWindow.webContents.session.setPermissionCheckHandler === 'function') {
+        mainWindow.webContents.session.setPermissionCheckHandler(() => false);
+    }
 }
 
 // Auto-updater event handlers
 function showUpdateAvailableDialog(info) {
     if (!mainWindow || mainWindow.isDestroyed()) return;
-    dialog.showMessageBox(mainWindow, {
+    dialog.showMessageBox(getDialogParentWindow(), {
         type: 'info',
         title: 'Update Available',
         message: `Version ${info.version} is available!`,
@@ -2116,13 +2333,31 @@ function showUpdateAvailableDialog(info) {
         cancelId: 1
     }).then(result => {
         if (result.response === 0) {
-            autoUpdater.downloadUpdate();
+            Promise.resolve(autoUpdater.downloadUpdate()).catch(err => console.error('Update download error:', err));
         }
     }).catch(err => console.error('Update dialog error:', err));
 }
 
+function showUpdateDownloadedDialog() {
+    if (!mainWindow || mainWindow.isDestroyed()) return;
+    dialog.showMessageBox(getDialogParentWindow(), {
+        type: 'info',
+        title: 'Update Ready',
+        message: 'Update downloaded successfully!',
+        detail: 'The update will be installed when you restart DateBack.',
+        buttons: ['Restart Now', 'Later'],
+        defaultId: 0,
+        cancelId: 1
+    }).then(result => {
+        if (result.response === 0) {
+            isQuitAndInstall = true;
+            autoUpdater.quitAndInstall();
+        }
+    }).catch(err => console.error('Update-downloaded dialog error:', err));
+}
+
 autoUpdater.on('update-available', (info) => {
-    if (organizerProcess) {
+    if (jobStarting || organizerProcess) {
         // A job is running — defer the dialog and notify renderer to show banner
         pendingUpdateInfo = info;
         if (mainWindow && !mainWindow.isDestroyed()) {
@@ -2142,19 +2377,11 @@ autoUpdater.on('download-progress', (_progressObj) => {
 });
 
 autoUpdater.on('update-downloaded', () => {
-    dialog.showMessageBox(mainWindow, {
-        type: 'info',
-        title: 'Update Ready',
-        message: 'Update downloaded successfully!',
-        detail: 'The update will be installed when you restart DateBack.',
-        buttons: ['Restart Now', 'Later'],
-        defaultId: 0,
-        cancelId: 1
-    }).then(result => {
-        if (result.response === 0) {
-            autoUpdater.quitAndInstall();
-        }
-    }).catch(err => console.error('Update-downloaded dialog error:', err));
+    if (jobStarting || organizerProcess) {
+        pendingUpdateDownloaded = true;
+        return;
+    }
+    showUpdateDownloadedDialog();
 });
 
 autoUpdater.on('error', (err) => {
@@ -2163,6 +2390,9 @@ autoUpdater.on('error', (err) => {
 });
 
 app.whenReady().then(() => {
+    // Clean up any orphaned organizer worker left over from a prior crash
+    cleanupOrphanedProcesses();
+
     createWindow();
 
     // Initialize support logs system AFTER app is ready
@@ -2196,7 +2426,7 @@ app.whenReady().then(() => {
 
     // Check for updates after window is ready (5 second delay)
     setTimeout(() => {
-        autoUpdater.checkForUpdates();
+        Promise.resolve(autoUpdater.checkForUpdates()).catch(err => console.error('Update check error:', err));
     }, 5000);
 
     app.on('activate', () => {
@@ -2207,6 +2437,11 @@ app.whenReady().then(() => {
 });
 
 app.on('before-quit', (e) => {
+    if (isQuitAndInstall) {
+        requestOrganizerShutdown('auto_updater_install');
+        stopSleepPreventionSafely();
+        return;
+    }
     if (isQuitting) return;
     isQuitting = true;
 
@@ -2215,8 +2450,7 @@ app.on('before-quit', (e) => {
     (async () => {
         try {
             requestOrganizerShutdown('app_before_quit');
-            clearPythonProcess();
-            stopCaffeinateSafely();
+            stopSleepPreventionSafely();
             if (logger) {
                 logger.info('App shutting down');
 
@@ -2244,8 +2478,7 @@ app.on('before-quit', (e) => {
 
 app.on('window-all-closed', () => {
     requestOrganizerShutdown('window_all_closed');
-    clearPythonProcess();
-    stopCaffeinateSafely();
+    stopSleepPreventionSafely();
     if (process.platform !== 'darwin') {
         app.quit();
     }
@@ -2258,11 +2491,26 @@ ipcMain.handle('select-zip-or-folder', async (event) => {
     if (!validateSender(event)) {
         return null;
     }
-    const result = await dialog.showOpenDialog(mainWindow, {
-        properties: ['openFile', 'openDirectory', 'multiSelections'],
-    });
+    const dialogOptions = process.platform === 'win32'
+        ? {
+            properties: ['openFile', 'multiSelections'],
+            filters: [{ name: 'ZIP Archives', extensions: ['zip'] }]
+        }
+        : {
+            properties: ['openFile', 'openDirectory', 'multiSelections']
+        };
+    const result = await dialog.showOpenDialog(getDialogParentWindow(), dialogOptions);
     if (result.canceled || result.filePaths.length === 0) return null;
     for (const selectedPath of result.filePaths) {
+        try {
+            const st = fs.lstatSync(selectedPath);
+            if (st.isDirectory()) {
+                approveDiscoveryReadDirectory(selectedPath);
+                continue;
+            }
+        } catch {
+            // Fall through to ZIP approval if stat fails (e.g. mocked path)
+        }
         approveZipFile(selectedPath);
     }
     return result.filePaths;
@@ -2276,25 +2524,19 @@ ipcMain.handle('discover-zip-set', async (event, { expand = false, folderPath = 
 
     const homeDir = app.getPath('home');
     const downloadsDir = app.getPath('downloads');
-    const desktopDir = path.join(homeDir, 'Desktop');
-
-    const SENSITIVE_ROOTS = new Set([
-        downloadsDir,
-        desktopDir,
-        path.join(homeDir, 'Documents'),
-        path.join(homeDir, 'Pictures'),
-    ]);
 
     let canonicalFolderPath = null;
 
-    // Validate folderPath if provided (must be inside home dir, must exist)
+    // Validate folderPath if provided (must be inside home dir or user-selected via picker, must exist)
     if (folderPath) {
         try {
             const sanitizedFolder = sanitizePathInput(folderPath, 'Folder path');
-            canonicalFolderPath = fs.realpathSync(sanitizedFolder);
-            const canonicalHome = getCanonicalPath(homeDir);
-            if (canonicalFolderPath !== canonicalHome && !canonicalFolderPath.startsWith(canonicalHome + path.sep)) {
-                return { success: false, error: 'Folder must be inside your home directory' };
+            canonicalFolderPath = realpathSyncNative(sanitizedFolder);
+            const allowedFolder =
+                isCanonicalInsideHome(canonicalFolderPath) ||
+                isCanonicalInsideApprovedDiscoveryDir(canonicalFolderPath);
+            if (!allowedFolder) {
+                return { success: false, error: 'Folder must be inside your home directory or chosen with the folder picker' };
             }
         } catch (e) {
             return { success: false, error: 'Could not access that folder' };
@@ -2303,7 +2545,7 @@ ipcMain.handle('discover-zip-set', async (event, { expand = false, folderPath = 
 
     const PRIMARY_RE = /^mydata~(\d+)\.zip$/i;
 
-    let primaryFiles = [];
+    let primaryCandidates = [];
     try {
         const { glob } = require('glob');
         const scanRoot = canonicalFolderPath || (expand ? homeDir : downloadsDir);
@@ -2320,8 +2562,18 @@ ipcMain.handle('discover-zip-set', async (event, { expand = false, folderPath = 
         const found = await glob(pattern, opts);
         for (const f of found) {
             const base = path.basename(f);
-            if (PRIMARY_RE.test(base)) {
-                primaryFiles.push(f);
+            if (!PRIMARY_RE.test(base)) {
+                continue;
+            }
+            // lstat-safe: skip broken symlinks, symlinks, and non-regular files
+            try {
+                const st = fs.lstatSync(f);
+                if (!st.isFile() || st.isSymbolicLink()) {
+                    continue;
+                }
+                primaryCandidates.push({ filePath: f, mtimeMs: st.mtimeMs });
+            } catch {
+                // Skip unreadable / broken symlink entries
             }
         }
     } catch (e) {
@@ -2331,15 +2583,17 @@ ipcMain.handle('discover-zip-set', async (event, { expand = false, folderPath = 
         }
     }
 
-    if (primaryFiles.length === 0) {
+    if (primaryCandidates.length === 0) {
         return { success: false, error: 'No Snapchat export ZIP found' };
     }
 
     // Pick the most recently modified primary
-    primaryFiles.sort((a, b) => fs.statSync(b).mtime - fs.statSync(a).mtime);
-    const primaryPath = primaryFiles[0];
+    primaryCandidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
+    const primaryPath = primaryCandidates[0].filePath;
     const seedFolder = path.dirname(primaryPath);
-    const stem = path.basename(primaryPath, '.zip'); // e.g. mydata~1234
+    const canonicalSeedFolder = getCanonicalPath(seedFolder);
+    // Case-insensitive .zip stem stripping (handles .ZIP as well as .zip)
+    const stem = path.basename(primaryPath).replace(/\.zip$/i, '');
 
     // Find companions: same folder, same stem, -N.zip suffix
     const escapedStem = stem.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -2350,20 +2604,22 @@ ipcMain.handle('discover-zip-set', async (event, { expand = false, folderPath = 
         for (const entry of entries) {
             if (!COMPANION_RE.test(entry)) continue;
             const full = path.join(seedFolder, entry);
-            const st = fs.lstatSync(full);
-            if (st.isFile()) companionPaths.push(full);
+            try {
+                const st = fs.lstatSync(full);
+                if (st.isFile() && !st.isSymbolicLink()) companionPaths.push(full);
+            } catch {
+                // Skip broken symlinks / unreadable entries
+            }
         }
         companionPaths.sort();
     } catch (e) {
         console.warn('discover-zip-set companion scan error:', e.message);
     }
 
-    const needsOrganizing = SENSITIVE_ROOTS.has(seedFolder);
+    const needsOrganizing = isSensitiveRoot(canonicalSeedFolder);
 
-    // Pre-approve the seedFolder so "Open ZIP Folder" works without a separate picker step
-    if (!needsOrganizing) {
-        approveDirectoryForPurpose(getCanonicalPath(seedFolder), 'output');
-    }
+    // Track ZIP folder in the separate reveal-only set (never grants write/delete, survives start-processing)
+    approveRevealOnlyDirectory(canonicalSeedFolder);
 
     return {
         success: true,
@@ -2374,6 +2630,25 @@ ipcMain.handle('discover-zip-set', async (event, { expand = false, folderPath = 
         needsOrganizing,
     };
 });
+
+function moveFileWithExdevFallback(src, dest) {
+    try {
+        fs.renameSync(src, dest);
+    } catch (err) {
+        if (err && err.code === 'EXDEV') {
+            const srcStat = fs.lstatSync(src);
+            fs.copyFileSync(src, dest, fs.constants.COPYFILE_EXCL);
+            const destStat = fs.lstatSync(dest);
+            if (destStat.size !== srcStat.size) {
+                try { fs.unlinkSync(dest); } catch { /* best effort */ }
+                throw new Error(`Copy size mismatch while moving ${path.basename(src)}`);
+            }
+            fs.unlinkSync(src);
+            return;
+        }
+        throw err;
+    }
+}
 
 // Move a set of Snapchat ZIPs into a new organized folder
 ipcMain.handle('organize-zip-set', async (event, { zipPaths, destFolderName } = {}) => {
@@ -2393,37 +2668,28 @@ ipcMain.handle('organize-zip-set', async (event, { zipPaths, destFolderName } = 
         requestedFolderName === '.' ||
         requestedFolderName === '..' ||
         requestedFolderName.includes('/') ||
-        requestedFolderName.includes('\\')
+        requestedFolderName.includes('\\') ||
+        requestedFolderName.includes('\0') ||
+        requestedFolderName.includes('\n') ||
+        requestedFolderName.includes('\r')
     ) {
         return { success: false, error: 'Destination folder name must be a single folder inside Pictures/SnapchatMemories' };
     }
 
     const homeDir = app.getPath('home');
     const canonicalHome = getCanonicalPath(homeDir);
+    const normalizedHome = normalizePathForCompare(canonicalHome);
     const picturesDir = path.join(homeDir, 'Pictures');
     const snapchatRoot = path.join(picturesDir, 'SnapchatMemories');
     const destFolder = path.join(snapchatRoot, requestedFolderName);
 
-    // Security: destination must be inside Pictures/SnapchatMemories
+    // Security: destination must be inside Pictures/SnapchatMemories (checked BEFORE creating anything)
     const canonicalRoot = getCanonicalPath(snapchatRoot);
     let canonical = getCanonicalPath(destFolder);
-    if (!canonical.startsWith(canonicalRoot + path.sep)) {
+    const normalizedRoot = normalizePathForCompare(canonicalRoot);
+    if (!normalizePathForCompare(canonical).startsWith(normalizedRoot + path.sep)) {
         return { success: false, error: 'Destination must be inside Pictures/SnapchatMemories' };
     }
-
-    try {
-        fs.mkdirSync(snapchatRoot, { recursive: true });
-        fs.mkdirSync(destFolder, { recursive: true });
-        const canonicalCreatedRoot = fs.realpathSync(snapchatRoot);
-        canonical = fs.realpathSync(destFolder);
-        if (!canonical.startsWith(canonicalCreatedRoot + path.sep)) {
-            return { success: false, error: 'Destination must be inside Pictures/SnapchatMemories' };
-        }
-    } catch (e) {
-        return { success: false, error: `Could not create folder: ${e.message}` };
-    }
-
-    approveDirectoryForPurpose(canonical, 'output');
 
     const PRIMARY_RE = /^mydata~\d+\.zip$/i;
     const VALID_ZIP_RE = /^mydata~\d+(-\d+)?\.zip$/i;
@@ -2432,52 +2698,90 @@ ipcMain.handle('organize-zip-set', async (event, { zipPaths, destFolderName } = 
     const movePlans = [];
     const plannedDestinations = new Set();
 
-    // Validate all source and destination paths before moving anything
+    // Validate ALL source and destination paths BEFORE creating or approving the destination folder
     for (const src of zipPaths) {
-        if (typeof src !== 'string' || !src.trim()) {
+        let sanitizedSrc;
+        try {
+            sanitizedSrc = sanitizePathInput(src, 'ZIP path');
+        } catch {
             return { success: false, error: 'Invalid ZIP path: must be a non-empty string' };
         }
-        const base = path.basename(src);
+        const base = path.basename(sanitizedSrc);
         if (!VALID_ZIP_RE.test(base)) {
             return { success: false, error: `Invalid ZIP filename: ${base}` };
         }
-        const srcCanonical = getCanonicalPath(src);
-        if (!srcCanonical.startsWith(canonicalHome + path.sep)) {
+
+        // Lstat raw resolved path BEFORE canonicalizing so symlinks & symlinked parents are caught
+        const resolvedSrc = path.resolve(sanitizedSrc);
+        let lstat;
+        try {
+            lstat = fs.lstatSync(resolvedSrc);
+        } catch (e) {
+            return { success: false, error: `ZIP file not found: ${base}` };
+        }
+        if (lstat.isSymbolicLink() || !lstat.isFile()) {
+            return { success: false, error: `Not a regular file: ${base}` };
+        }
+
+        let srcCanonical;
+        try {
+            srcCanonical = realpathSyncNative(resolvedSrc);
+        } catch (e) {
+            return { success: false, error: `ZIP file not found: ${base}` };
+        }
+        if (normalizePathForCompare(srcCanonical) !== normalizePathForCompare(resolvedSrc)) {
+            return { success: false, error: `ZIP path cannot reside inside a symlinked directory: ${base}` };
+        }
+        if (!normalizePathForCompare(srcCanonical).startsWith(normalizedHome + path.sep)) {
             return { success: false, error: `ZIP path must be inside home directory: ${base}` };
         }
         if (isSensitiveRoot(srcCanonical)) {
             return { success: false, error: `Refusing to move from sensitive root: ${base}` };
         }
-        let lstat;
-        try {
-            lstat = fs.lstatSync(srcCanonical);
-        } catch (e) {
-            return { success: false, error: `ZIP file not found: ${base}` };
-        }
-        if (!lstat.isFile()) {
-            return { success: false, error: `Not a regular file: ${base}` };
-        }
+
         const dest = path.join(canonical, base);
-        if (plannedDestinations.has(dest)) {
+        const normalizedDest = normalizePathForCompare(dest);
+        if (plannedDestinations.has(normalizedDest)) {
             return { success: false, error: `Duplicate ZIP filename in selected set: ${base}` };
         }
-        plannedDestinations.add(dest);
+        plannedDestinations.add(normalizedDest);
         if (fs.existsSync(dest)) {
             return { success: false, error: `Destination ZIP already exists: ${base}` };
         }
         movePlans.push({ srcCanonical, base, dest });
     }
 
+    // Create destination folder only after all inputs passed validation
+    try {
+        fs.mkdirSync(snapchatRoot, { recursive: true });
+        fs.mkdirSync(destFolder, { recursive: true });
+        const canonicalCreatedRoot = realpathSyncNative(snapchatRoot);
+        canonical = realpathSyncNative(destFolder);
+        if (!normalizePathForCompare(canonical).startsWith(normalizePathForCompare(canonicalCreatedRoot) + path.sep)) {
+            return { success: false, error: 'Destination must be inside Pictures/SnapchatMemories' };
+        }
+    } catch (e) {
+        return { success: false, error: `Could not create folder: ${e.message}` };
+    }
+
+    // Rebind dest paths to the post-creation canonical folder
+    for (const plan of movePlans) {
+        plan.dest = path.join(canonical, plan.base);
+        if (fs.existsSync(plan.dest)) {
+            return { success: false, error: `Destination ZIP already exists: ${plan.base}` };
+        }
+    }
+
     const movedPairs = []; // Track { dest, src } for rollback
     for (const { srcCanonical, base, dest } of movePlans) {
         try {
-            fs.renameSync(srcCanonical, dest);
+            moveFileWithExdevFallback(srcCanonical, dest);
             movedPairs.push({ dest, src: srcCanonical });
             if (PRIMARY_RE.test(base)) primaryPath = dest;
         } catch (e) {
             // Attempt rollback of already-moved files
             for (const { dest: movedDest, src: origSrc } of movedPairs) {
-                try { fs.renameSync(movedDest, origSrc); } catch (_) { /* best effort */ }
+                try { moveFileWithExdevFallback(movedDest, origSrc); } catch (_) { /* best effort */ }
             }
             return {
                 success: false,
@@ -2486,40 +2790,49 @@ ipcMain.handle('organize-zip-set', async (event, { zipPaths, destFolderName } = 
         }
     }
 
+    approveRevealOnlyDirectory(canonical);
     return { success: true, primaryPath, folderPath: canonical, movedCount: movedPairs.length };
 });
 
 // Open folder dialog for purpose-specific folder selection
 ipcMain.handle('select-folder', async (event, purpose = 'output') => {
-    const unauthorizedResponse = enforceAuthorizedSender(event, { success: false, error: 'Unauthorized sender' });
-    if (unauthorizedResponse !== null) {
-        return unauthorizedResponse;
+    if (!validateSender(event)) {
+        return null;
     }
 
-    const result = await dialog.showOpenDialog(mainWindow, {
+    const result = await dialog.showOpenDialog(getDialogParentWindow(), {
         properties: ['openDirectory', 'createDirectory']
     });
 
-    const selectedPath = result.filePaths[0] || null;
-
-    // Track user-approved directories for security validation
-    if (selectedPath) {
-        const canonical = getCanonicalPath(selectedPath);
-
-        // Security: Prevention of root directory selection
-        if (isSensitiveRoot(canonical)) {
-            // We can't easily show UI error here as it returns to renderer, 
-            // but we can refuse to create an approval entry, effectively failing later checks.
-            console.error(`[SECURITY] refused to approve sensitive root: ${canonical}`);
-        } else {
-            approveDirectoryForPurpose(canonical, purpose);
-        }
+    if (result.canceled || !result.filePaths || result.filePaths.length === 0) {
+        return null;
     }
 
+    const selectedPath = result.filePaths[0] || null;
+    if (!selectedPath) {
+        return null;
+    }
+
+    const canonical = getCanonicalPath(selectedPath);
+
+    // Security: Prevention of root/system directory selection
+    if (isSensitiveRoot(canonical)) {
+        console.error(`[SECURITY] refused to approve sensitive root: ${canonical}`);
+        await dialog.showMessageBox(getDialogParentWindow(), {
+            type: 'warning',
+            title: 'Folder Not Allowed',
+            message: 'Please choose a subfolder instead',
+            detail: getSensitiveRootError(canonical),
+            buttons: ['OK']
+        });
+        return null;
+    }
+
+    approveDirectoryForPurpose(canonical, purpose);
     return selectedPath;
 });
 
-// Open folder in Finder
+// Open folder in Finder / Explorer
 ipcMain.handle('open-folder', async (event, folderPath) => {
     const unauthorizedResponse = enforceAuthorizedSender(event, { success: false, error: 'Unauthorized sender' });
     if (unauthorizedResponse) {
@@ -2545,21 +2858,23 @@ ipcMain.handle('open-folder', async (event, folderPath) => {
         return { success: false, error: 'Invalid path' };
     }
 
-    // Security: Only allow opening approved directories or current session dir
-    // We strictly verify the CANONICAL path against our approved set.
-    // UX Update: Allow subfolders of approved directories.
+    // Security: Only allow opening approved directories, reveal-only ZIP dirs, or current session dir
     const isApproved = authorizeOpenFolderTarget(canonicalPath);
-
-    // We removed the broad "safeDefaults" (Documents/Downloads) to prevent arbitrary file access.
-    // Users must strictly pick a folder to "approve" it for opening.
 
     if (!isApproved) {
         console.error(`[SECURITY] Blocked open-folder for unapproved path: ${canonicalPath}`);
         return { success: false, error: 'Access denied: Folder not in approved list.' };
     }
 
-    shell.openPath(canonicalPath);
-    return { success: true };
+    try {
+        const openErr = await shell.openPath(canonicalPath);
+        if (openErr) {
+            return { success: false, error: openErr };
+        }
+        return { success: true };
+    } catch (e) {
+        return { success: false, error: e?.message || 'Failed to open folder' };
+    }
 });
 
 // Open URL in browser (ELEC-002: Whitelist protocols)
@@ -2595,14 +2910,17 @@ ipcMain.handle('get-defaults', async (event) => {
     }
 
     const homeDir = app.getPath('home');
-    const downloadsDir = app.getPath('downloads');
+    const defaultOutputDir = path.join(homeDir, 'Pictures', 'SnapchatMemories');
+
+    // Approve the default output dir for output use so clear-output-folder / resume work in a fresh session
+    approveDirectoryForPurpose(getCanonicalPath(defaultOutputDir), 'output');
 
     // ZIP discovery is now handled by 'discover-zip-set'; get-defaults no longer auto-sets the ZIP.
     let defaultZip = null;
 
     return {
         zipPath: defaultZip,
-        outputDir: path.join(homeDir, 'Pictures', 'SnapchatMemories')
+        outputDir: defaultOutputDir
     };
 });
 
@@ -2649,8 +2967,18 @@ ipcMain.handle('get-resume-manifest', async (event, payload = {}) => {
         let zipMatch;
         if (zipPath && data && data.zip_fingerprint) {
             try {
-                const fingerprint = computeResumeZipSetFingerprint(zipPath);
-                zipMatch = fingerprint === data.zip_fingerprint;
+                const sanitizedZip = sanitizePathInput(zipPath, 'ZIP path');
+                const canonicalZip = getCanonicalPath(sanitizedZip);
+                const zipAuth = authorizeReadPath(canonicalZip, {
+                    allowApprovedZip: true,
+                    error: 'ZIP path is outside approved locations.'
+                });
+                if (zipAuth.success) {
+                    const fingerprint = computeResumeZipSetFingerprint(canonicalZip);
+                    zipMatch = fingerprint === data.zip_fingerprint;
+                } else {
+                    zipMatch = undefined;
+                }
             } catch (e) {
                 zipMatch = undefined;
             }
@@ -2668,47 +2996,30 @@ ipcMain.handle('check-battery-status', async (event) => {
     }
 
     try {
-        const { spawnSync } = require('child_process');
-        const result = spawnSync('pmset', ['-g', 'batt'], { shell: false, encoding: 'utf8' });
-        const output = result.stdout || '';
-        const isOnBattery = output.includes("'Battery Power'") || output.includes("discharging");
-        const isOnAC = output.includes("'AC Power'") || output.includes("AC attached");
-        return {
-            success: true,
-            onBattery: isOnBattery && !isOnAC
-        };
+        const monitor = getMainDep('powerMonitor', powerMonitor);
+        if (monitor && typeof monitor.isOnBatteryPower === 'function') {
+            return {
+                success: true,
+                onBattery: Boolean(monitor.isOnBatteryPower())
+            };
+        }
+        return { success: false, onBattery: false };
     } catch (e) {
         console.warn('Could not check battery status:', e.message);
         return { success: false, onBattery: false };
     }
 });
 
-// Stop processing - kill the running process and caffeinate
+// Stop processing - stop the active worker (start or retry mode) and sleep prevention
 ipcMain.handle('stop-processing', async (event) => {
     if (!validateSender(event)) {
         return { success: false, error: 'Unauthorized sender' };
     }
-    // Kill caffeinate if running
-    stopCaffeinateSafely();
+    stopSleepPreventionSafely();
 
-    if (pythonProcess) {
-        pythonProcess._intentionallyStopped = true; // Flag to prevent error message on process exit
-        const activePid = Number(pythonProcess.pid);
-        if (Number.isInteger(activePid) && activePid > 0) {
-            updateTrackedWorkerState(activePid, {
-                stopRequested: true,
-                stopReason: 'manual_stop',
-                stopRequestedAt: new Date().toISOString()
-            });
-            try {
-                terminateTrackedWorkerProcessTree(activePid);
-            } catch (error) {
-                pythonProcess.kill('SIGTERM');
-            }
-        } else {
-            pythonProcess.kill('SIGTERM');
-        }
-        clearPythonProcess();
+    if (organizerProcess) {
+        stopOrganizerProcessGracefully(organizerProcess, 'manual_stop');
+        // Do NOT clear organizerProcess here; it is cleared when the process actually exits.
         return { success: true };
     }
     return { success: false, error: 'No process running' };
@@ -2720,6 +3031,9 @@ ipcMain.handle('clear-output-folder', async (event, payload = {}) => {
     if (unauthorizedResponse) {
         return unauthorizedResponse;
     }
+    if (jobStarting || organizerProcess) {
+        return { success: false, error: 'A job is currently running.' };
+    }
     const { outputDir } = payload && typeof payload === 'object' ? payload : {};
     const canonicalOutputDirResult = sanitizeAndCanonicalizePath(outputDir, 'Output directory');
     if (!canonicalOutputDirResult.success) {
@@ -2727,7 +3041,8 @@ ipcMain.handle('clear-output-folder', async (event, payload = {}) => {
     }
     const canonicalOutputDir = canonicalOutputDirResult.canonicalPath;
     const outputAuthorization = authorizeCanonicalOutputDir(canonicalOutputDir, {
-        rejectSensitiveRoot: false,
+        rejectSensitiveRoot: true,
+        sensitiveRootError: getSensitiveRootError(canonicalOutputDir),
         allowDefaultSubpath: false,
         allowApprovedExact: true,
         allowCurrentSessionExact: true,
@@ -2789,91 +3104,96 @@ ipcMain.handle('start-processing', async (event, payload = {}) => {
     if (!validateSenderFn(event)) {
         return { success: false, error: 'Unauthorized sender' };
     }
-    if (organizerProcess) {
+    if (jobStarting || organizerProcess) {
         return { success: false, error: 'A processing job is already running.' };
     }
-    const validateZipPathForProcessingFn = getMainDep('validateZipPathForProcessing', validateZipPathForProcessing);
-    const validateOutputDirFn = getMainDep('validateAndCanonicalizeOutputDir', validateAndCanonicalizeOutputDir);
-    const resolveAutoUploadOptionsFn = getMainDep('resolveAndValidateAutoUploadOptions', resolveAndValidateAutoUploadOptions);
-    const buildStartArgsFn = getMainDep('buildOrganizerArgsForStart', buildOrganizerArgsForStart);
-    const resolveOrganizerCommandFn = getMainDep('resolveOrganizerCommand', resolveOrganizerCommand);
-    const runOrganizerSubprocessFn = getMainDep('runOrganizerSubprocess', runOrganizerSubprocess);
-    const cleanupOrphanedProcessesFn = getMainDep('cleanupOrphanedProcesses', cleanupOrphanedProcesses);
-    const {
-        zipPath,
-        outputDir,
-        pauseBetweenBatches,
-        resumeMode,
-        autoUpload,
-        destinationDir,
-        cacheGb,
-        cacheLowGb,
-        uploadMode,
-        stagingDir,
-        cacheComputation
-    } = payload && typeof payload === 'object' ? payload : {};
-    const outputValidation = validateOutputDirFn(outputDir, {
-        allowCurrentSession: false,
-        includeSymlinkPathValidationError: true,
-        createIfMissing: true,
-        unapprovedError: 'Output directory not approved. Please use the folder picker.',
-        unapprovedLogPrefix: '[SECURITY] Rejected unapproved output directory',
-        sensitiveRootError: null,
-        sensitiveRootLog: true
-    });
-    if (!outputValidation.success) {
-        return outputValidation.response;
-    }
-    const canonicalOutputDir = outputValidation.canonicalOutputDir;
+    jobStarting = true;
 
-    const autoUploadEnabled = !!autoUpload;
-    const manualCloudUploadEnabled = !!pauseBetweenBatches;
-    if (autoUploadEnabled && manualCloudUploadEnabled) {
-        return {
-            success: false,
-            errorType: 'MODE_CONFLICT',
-            message: 'Choose either Store Memories on Cloud or Store Memories on Computer with Pause after batch (not both).',
-            error: 'Choose either Store Memories on Cloud or Store Memories on Computer with Pause after batch (not both).'
-        };
-    }
+    try {
+        const validateZipPathForProcessingFn = getMainDep('validateZipPathForProcessing', validateZipPathForProcessing);
+        const validateZipArchiveFn = getMainDep('validateZipArchive', validateZipArchive);
+        const validateOutputDirFn = getMainDep('validateAndCanonicalizeOutputDir', validateAndCanonicalizeOutputDir);
+        const resolveAutoUploadOptionsFn = getMainDep('resolveAndValidateAutoUploadOptions', resolveAndValidateAutoUploadOptions);
+        const buildStartArgsFn = getMainDep('buildOrganizerArgsForStart', buildOrganizerArgsForStart);
+        const resolveOrganizerCommandFn = getMainDep('resolveOrganizerCommand', resolveOrganizerCommand);
+        const runOrganizerSubprocessFn = getMainDep('runOrganizerSubprocess', runOrganizerSubprocess);
+        const cleanupOrphanedProcessesFn = getMainDep('cleanupOrphanedProcesses', cleanupOrphanedProcesses);
+        const {
+            zipPath,
+            outputDir,
+            pauseBetweenBatches,
+            resumeMode,
+            autoUpload,
+            destinationDir,
+            cacheGb,
+            cacheLowGb,
+            uploadMode,
+            stagingDir,
+            cacheComputation
+        } = payload && typeof payload === 'object' ? payload : {};
+        const outputValidation = validateOutputDirFn(outputDir, {
+            allowCurrentSession: false,
+            includeSymlinkPathValidationError: true,
+            createIfMissing: true,
+            unapprovedError: 'Output directory not approved. Please use the folder picker.',
+            unapprovedLogPrefix: '[SECURITY] Rejected unapproved output directory',
+            sensitiveRootError: null,
+            sensitiveRootLog: true
+        });
+        if (!outputValidation.success) {
+            return outputValidation.response;
+        }
+        const canonicalOutputDir = outputValidation.canonicalOutputDir;
 
-    const zipValidation = validateZipPathForProcessingFn(zipPath);
-    if (!zipValidation.success) {
-        return zipValidation.response;
-    }
-    const canonicalZipPath = zipValidation.canonicalZipPath;
+        const autoUploadEnabled = !!autoUpload;
+        const manualCloudUploadEnabled = !!pauseBetweenBatches;
+        if (autoUploadEnabled && manualCloudUploadEnabled) {
+            return {
+                success: false,
+                errorType: 'MODE_CONFLICT',
+                message: 'Choose either Store Memories on Cloud or Store Memories on Computer with Pause after batch (not both).',
+                error: 'Choose either Store Memories on Cloud or Store Memories on Computer with Pause after batch (not both).'
+            };
+        }
 
-    const autoUploadValidation = await resolveAutoUploadOptionsFn(
-        { autoUpload, destinationDir, cacheGb, cacheLowGb, uploadMode, stagingDir, maxUploadRetries: undefined },
-        canonicalOutputDir,
-        { withDiskPreflight: true, isRetry: false, cacheComputation }
-    );
-    if (!autoUploadValidation.success) {
-        return autoUploadValidation.response;
-    }
-    const autoUploadOptions = autoUploadValidation.options;
+        const zipValidation = validateZipPathForProcessingFn(zipPath);
+        if (!zipValidation.success) {
+            return zipValidation.response;
+        }
+        const canonicalZipPath = zipValidation.canonicalZipPath;
 
-    return new Promise((resolve) => {
-        let settled = false;
-        const settle = (payload) => {
-            if (settled) return;
-            settled = true;
-            resolve(payload);
-        };
+        const archiveValidation = await validateZipArchiveFn(canonicalZipPath);
+        if (!archiveValidation || !archiveValidation.found) {
+            return {
+                success: false,
+                error: archiveValidation?.error || 'Selected ZIP does not contain a valid Snapchat memories_history.json.'
+            };
+        }
+
+        const autoUploadValidation = await resolveAutoUploadOptionsFn(
+            { autoUpload, destinationDir, cacheGb, cacheLowGb, uploadMode, stagingDir, maxUploadRetries: undefined },
+            canonicalOutputDir,
+            { withDiskPreflight: true, isRetry: false, cacheComputation }
+        );
+        if (!autoUploadValidation.success) {
+            return autoUploadValidation.response;
+        }
+        const autoUploadOptions = autoUploadValidation.options;
 
         // Find bundled executables
         const isDev = !app.isPackaged;
 
-        // Reset approved dirs for this run — currentValidatedOutputDir covers open-folder for the session.
+        // Reset write-approved dirs for this run — currentValidatedOutputDir covers open-folder for the session,
+        // and approvedRevealOnlyDirs intentionally survives so "Open ZIP Folder" keeps working.
         approvedOutputDirs.clear();
         approvedAutoUploadDestinationDirs.clear();
         approvedAutoUploadStagingDirs.clear();
-        approvedOutputDirs.add(canonicalOutputDir);
+        approvedOutputDirs.add(normalizePathForCompare(canonicalOutputDir));
         if (autoUploadOptions && autoUploadOptions.canonicalDestinationDir) {
-            approvedAutoUploadDestinationDirs.add(autoUploadOptions.canonicalDestinationDir);
+            approvedAutoUploadDestinationDirs.add(normalizePathForCompare(autoUploadOptions.canonicalDestinationDir));
         }
         if (autoUploadOptions && autoUploadOptions.canonicalStagingDir) {
-            approvedAutoUploadStagingDirs.add(autoUploadOptions.canonicalStagingDir);
+            approvedAutoUploadStagingDirs.add(normalizePathForCompare(autoUploadOptions.canonicalStagingDir));
         }
 
         // Build CLI arguments
@@ -2888,10 +3208,8 @@ ipcMain.handle('start-processing', async (event, payload = {}) => {
             })
         ];
 
-        // Process paused check is handled by Python script resume signal logic
-
-        // Start caffeinate only after synchronous start validation has passed.
-        startCaffeinateSafely();
+        // Start sleep prevention only after all validation has passed.
+        startSleepPreventionSafely();
 
         const { organizer, processEnv } = prepareStartOrganizerRun({
             isDev,
@@ -2901,13 +3219,18 @@ ipcMain.handle('start-processing', async (event, payload = {}) => {
             cleanupOrphanedProcessesFn,
             resolveOrganizerCommandFn
         });
-        runOrganizerSubprocessFn({
+        return await runOrganizerSubprocessFn({
             organizer,
             env: processEnv,
             mode: 'start',
             sessionOutputDir: canonicalOutputDir
-        }).then(settle);
-    });
+        });
+    } catch (err) {
+        stopSleepPreventionSafely();
+        return { success: false, error: err?.message || 'Failed to start processing' };
+    } finally {
+        jobStarting = false;
+    }
 });
 
 // Resume batch processing (ELEC-001: Hardened - main process controls file path)
@@ -2962,46 +3285,47 @@ ipcMain.handle('retry-corrupted', async (event, {
     if (!validateSenderFn(event)) {
         return { success: false, error: 'Unauthorized sender' };
     }
-    if (organizerProcess) {
+    if (jobStarting || organizerProcess) {
         return { success: false, error: 'A processing job is already running.' };
     }
-    const validateOutputDirFn = getMainDep('validateAndCanonicalizeOutputDir', validateAndCanonicalizeOutputDir);
-    const resolveAutoUploadOptionsFn = getMainDep('resolveAndValidateAutoUploadOptions', resolveAndValidateAutoUploadOptions);
-    const buildRetryArgsFn = getMainDep('buildOrganizerArgsForRetry', buildOrganizerArgsForRetry);
-    const resolveOrganizerCommandFn = getMainDep('resolveOrganizerCommand', resolveOrganizerCommand);
-    const runOrganizerSubprocessFn = getMainDep('runOrganizerSubprocess', runOrganizerSubprocess);
-    const fsExistsSyncFn = getMainDep('fsExistsSync', fs.existsSync.bind(fs));
-    const outputValidation = validateOutputDirFn(outputDir, {
-        allowCurrentSession: true,
-        includeSymlinkPathValidationError: false,
-        createIfMissing: false,
-        unapprovedError: 'Output directory not approved',
-        unapprovedLogPrefix: '[SECURITY] retry-corrupted rejected unapproved outputDir',
-        sensitiveRootError: 'Output directory is a restricted system folder.',
-        sensitiveRootLog: false
-    });
-    if (!outputValidation.success) {
-        return outputValidation.response;
-    }
-    const canonicalOutputDir = outputValidation.canonicalOutputDir;
+    jobStarting = true;
 
-    const autoUploadValidation = await resolveAutoUploadOptionsFn(
-        { autoUpload, destinationDir, cacheGb, cacheLowGb, uploadMode, stagingDir, maxUploadRetries },
-        canonicalOutputDir,
-        { withDiskPreflight: false, isRetry: true, cacheComputation: null }
-    );
-    if (!autoUploadValidation.success) {
-        return autoUploadValidation.response;
-    }
-    const autoUploadOptions = autoUploadValidation.options;
+    try {
+        const validateOutputDirFn = getMainDep('validateAndCanonicalizeOutputDir', validateAndCanonicalizeOutputDir);
+        const resolveAutoUploadOptionsFn = getMainDep('resolveAndValidateAutoUploadOptions', resolveAndValidateAutoUploadOptions);
+        const buildRetryArgsFn = getMainDep('buildOrganizerArgsForRetry', buildOrganizerArgsForRetry);
+        const resolveOrganizerCommandFn = getMainDep('resolveOrganizerCommand', resolveOrganizerCommand);
+        const runOrganizerSubprocessFn = getMainDep('runOrganizerSubprocess', runOrganizerSubprocess);
+        const fsExistsSyncFn = getMainDep('fsExistsSync', fs.existsSync.bind(fs));
+        const outputValidation = validateOutputDirFn(outputDir, {
+            allowCurrentSession: true,
+            includeSymlinkPathValidationError: false,
+            createIfMissing: false,
+            unapprovedError: 'Output directory not approved',
+            unapprovedLogPrefix: '[SECURITY] retry-corrupted rejected unapproved outputDir',
+            sensitiveRootError: 'Output directory is a restricted system folder.',
+            sensitiveRootLog: false
+        });
+        if (!outputValidation.success) {
+            return outputValidation.response;
+        }
+        const canonicalOutputDir = outputValidation.canonicalOutputDir;
 
-    return new Promise((resolve) => {
+        const autoUploadValidation = await resolveAutoUploadOptionsFn(
+            { autoUpload, destinationDir, cacheGb, cacheLowGb, uploadMode, stagingDir, maxUploadRetries },
+            canonicalOutputDir,
+            { withDiskPreflight: false, isRetry: true, cacheComputation: null }
+        );
+        if (!autoUploadValidation.success) {
+            return autoUploadValidation.response;
+        }
+        const autoUploadOptions = autoUploadValidation.options;
+
         // Find the detailed_report.json
         const reportPath = path.join(canonicalOutputDir, 'detailed_report.json');
 
         if (!fsExistsSyncFn(reportPath)) {
-            resolve({ success: false, error: 'No detailed_report.json found. Run full processing first.' });
-            return;
+            return { success: false, error: 'No detailed_report.json found. Run full processing first.' };
         }
 
         const isDev = !app.isPackaged;
@@ -3010,15 +3334,32 @@ ipcMain.handle('retry-corrupted', async (event, {
             canonicalOutputDir,
             autoUploadOptions
         });
+        startSleepPreventionSafely();
         const { organizer, processEnv } = prepareRetryOrganizerRun({
             isDev,
             retryArgs,
             resolveOrganizerCommandFn
         });
-        runOrganizerSubprocessFn({
+        return await runOrganizerSubprocessFn({
             organizer,
             env: processEnv,
-            mode: 'retry'
-        }).then(resolve);
-    });
+            mode: 'retry',
+            sessionOutputDir: canonicalOutputDir
+        });
+    } catch (err) {
+        stopSleepPreventionSafely();
+        return { success: false, error: err?.message || 'Retry process failed' };
+    } finally {
+        jobStarting = false;
+    }
 });
+
+if (isMainTestMode()) {
+    module.exports = {
+        findNearestExistingPath,
+        buildOrganizerProcessEnv,
+        buildOrganizerVerificationTokens,
+        trackedWorkerStateMatchesCommand,
+        resolveOrganizerCommand
+    };
+}

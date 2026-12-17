@@ -9,7 +9,7 @@
     "hardenedRuntime": true,
     "gatekeeperAssess": false,
     "entitlements": "build/entitlements.mac.plist",
-    "entitlementsInherit": "build/entitlements.mac.plist",
+    "entitlementsInherit": "build/entitlements.inherit.mac.plist",
     "notarize": true,
     "extendInfo": {
       "NSDownloadsFolderUsageDescription": "DateBack searches your Downloads folder to find your Snapchat export ZIP file automatically.",
@@ -29,9 +29,14 @@
     "THIRD_PARTY_NOTICES.txt"
   ],
   "asar": true,
-  "asarUnpack": [
-    "assets/bin/**/*"
-  ],
+  "electronFuses": {
+    "runAsNode": false,
+    "enableNodeOptionsEnvironmentVariable": false,
+    "enableNodeCliInspectArguments": false,
+    "enableEmbeddedAsarIntegrityValidation": true,
+    "onlyLoadAppFromAsar": true,
+    "enableCookieEncryption": true
+  },
   "extraResources": [
     { "from": "assets/bin/mac-arm64/memory-organizer", "to": "bin/memory-organizer" },
     { "from": "assets/bin/mac-arm64/ffmpeg", "to": "bin/ffmpeg" }
