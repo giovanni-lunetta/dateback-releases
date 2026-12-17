@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       ffmpeg_version:
-        description: "FFmpeg release version to build for macOS (e.g. 8.1.1)"
+        description: "FFmpeg release version to build (e.g. 8.1.1)"
         required: false
         default: "8.1.1"
 
@@ -17,7 +17,7 @@ jobs:
       matrix:
         include:
           - arch: arm64
-            runner: macos-14
+            runner: macos-15
             expected_lipo: arm64
           - arch: x64
             runner: macos-15-intel
@@ -58,13 +58,13 @@ jobs:
             --disable-ffplay \
             --disable-ffprobe \
             --disable-autodetect \
+            --disable-iconv \
             --enable-static \
             --disable-shared \
             --enable-videotoolbox \
             --enable-audiotoolbox \
             --enable-zlib \
-            --enable-bzlib \
-            --enable-iconv
+            --enable-bzlib
           make -j"$(sysctl -n hw.ncpu)"
           make install
           cp ../install/bin/ffmpeg ../out/ffmpeg
@@ -139,29 +139,65 @@ jobs:
             ffmpeg-build/out/SOURCE_SHA256.txt
           if-no-files-found: error
 
-  fetch-windows-lgpl:
+  build-windows:
     runs-on: windows-latest
     permissions:
       contents: read
 
     steps:
-      - name: Download BtbN FFmpeg 8.1 LGPL static build (win64)
+      - name: Install MSYS2 MinGW-w64 toolchain (gcc, nasm, make)
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          New-Item -ItemType Directory -Force -Path "win-ffmpeg" | Out-Null
-          $url = "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n8.1-latest-win64-lgpl-8.1.zip"
-          Invoke-WebRequest -Uri $url -OutFile "win-ffmpeg\ffmpeg-lgpl.zip"
-          Expand-Archive -Path "win-ffmpeg\ffmpeg-lgpl.zip" -DestinationPath "win-ffmpeg\extracted" -Force
-          $exe = Get-ChildItem -Path "win-ffmpeg\extracted" -Recurse -Filter "ffmpeg.exe" | Select-Object -First 1
-          if (-not $exe) { throw "ffmpeg.exe not found in archive" }
-          Copy-Item $exe.FullName "win-ffmpeg\ffmpeg.exe" -Force
+          & "C:\msys64\usr\bin\bash.exe" -lc "pacman -Sy --noconfirm --needed mingw-w64-x86_64-gcc mingw-w64-x86_64-nasm make diffutils tar xz curl"
+          if ($LASTEXITCODE -ne 0) { throw "MSYS2 pacman failed with exit code $LASTEXITCODE" }
+
+      - name: Download, configure, and compile minimal LGPL-2.1 FFmpeg (win-x64)
+        shell: pwsh
+        env:
+          FFMPEG_VERSION: ${{ inputs.ffmpeg_version || '8.1.1' }}
+          MSYSTEM: MINGW64
+          CHERE_INVOKING: "1"
+        run: |
+          $ErrorActionPreference = "Stop"
+          & "C:\msys64\usr\bin\bash.exe" -lc '
+            set -euo pipefail
+            mkdir -p win-ffmpeg/out
+            cd win-ffmpeg
+            curl -fsSL "https://ffmpeg.org/releases/ffmpeg-${FFMPEG_VERSION}.tar.xz" -o "ffmpeg-${FFMPEG_VERSION}.tar.xz"
+            tar -xf "ffmpeg-${FFMPEG_VERSION}.tar.xz"
+            cd "ffmpeg-${FFMPEG_VERSION}"
+            ./configure \
+              --prefix="$(pwd)/../install" \
+              --arch=x86_64 \
+              --target-os=mingw32 \
+              --disable-gpl \
+              --disable-nonfree \
+              --disable-version3 \
+              --disable-debug \
+              --disable-doc \
+              --disable-ffplay \
+              --disable-ffprobe \
+              --disable-autodetect \
+              --disable-iconv \
+              --enable-static \
+              --disable-shared \
+              --enable-mediafoundation \
+              --extra-ldflags="-static"
+            make -j"$(nproc)"
+            make install
+            cp ../install/bin/ffmpeg.exe ../out/ffmpeg.exe
+          '
+          if ($LASTEXITCODE -ne 0) { throw "Windows FFmpeg build failed with exit code $LASTEXITCODE" }
 
       - name: Verify LGPL-2.1 license, PE x64 header, encoders, and smoke test
         shell: pwsh
+        env:
+          FFMPEG_VERSION: ${{ inputs.ffmpeg_version || '8.1.1' }}
         run: |
           $ErrorActionPreference = "Stop"
-          $exe = ".\win-ffmpeg\ffmpeg.exe"
+          $exe = ".\win-ffmpeg\out\ffmpeg.exe"
+          if (-not (Test-Path $exe)) { throw "ffmpeg.exe not found at $exe" }
 
           # PE x64 check
           $bytes = [System.IO.File]::ReadAllBytes((Resolve-Path $exe))
@@ -181,14 +217,14 @@ jobs:
 
           # Encoder check
           $enc = & $exe -hide_banner -encoders 2>&1 | Out-String
-          if ($enc -notmatch "libopenh264|h264_mf") {
-            throw "Expected libopenh264 or h264_mf encoder in Windows LGPL build"
+          if ($enc -notmatch "h264_mf") {
+            throw "Expected h264_mf encoder in Windows LGPL build"
           }
 
           # Smoke test
           $tmp = Join-Path $env:TEMP "dateback-ffmpeg-smoke"
           New-Item -ItemType Directory -Force -Path $tmp | Out-Null
-          & $exe -nostdin -y -f lavfi -i testsrc=duration=1:size=320x240:rate=15 -c:v libopenh264 "$tmp\in.mp4"
+          & $exe -nostdin -y -f lavfi -i testsrc=duration=1:size=320x240:rate=15 -c:v mpeg4 "$tmp\in.mp4"
           if ($LASTEXITCODE -ne 0) { throw "Smoke test encode failed" }
           & $exe -nostdin -y -i "$tmp\in.mp4" -map 0 -map_metadata 0 -c copy -metadata creation_time=2024-01-02T03:04:05.000000Z "$tmp\out.mp4"
           if ($LASTEXITCODE -ne 0) { throw "Smoke test remux failed" }
@@ -197,18 +233,18 @@ jobs:
           $hash = (Get-FileHash -Path $exe -Algorithm SHA256).Hash
           @"
           Binary: win-x64/ffmpeg.exe
-          Source: BtbN/FFmpeg-Builds (ffmpeg-n8.1-latest-win64-lgpl-8.1.zip)
+          FFmpeg Version: $env:FFMPEG_VERSION
           License: LGPL-2.1-or-later
           $ver
           SHA256: $hash
-          "@ | Set-Content -Path "win-ffmpeg\BUILD_INFO.txt" -Encoding UTF8
-          Get-Content "win-ffmpeg\BUILD_INFO.txt"
+          "@ | Set-Content -Path "win-ffmpeg\out\BUILD_INFO.txt" -Encoding UTF8
+          Get-Content "win-ffmpeg\out\BUILD_INFO.txt"
 
       - name: Upload Windows LGPL FFmpeg artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: ffmpeg-lgpl-win-x64
           path: |
-            win-ffmpeg/ffmpeg.exe
-            win-ffmpeg/BUILD_INFO.txt
+            win-ffmpeg/out/ffmpeg.exe
+            win-ffmpeg/out/BUILD_INFO.txt
           if-no-files-found: error
