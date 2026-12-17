@@ -7,12 +7,17 @@ on:
         description: "FFmpeg release version to build (e.g. 8.1.1)"
         required: false
         default: "8.1.1"
+      platforms:
+        description: "Platforms to build: all, macos, or windows"
+        required: false
+        default: "all"
 
 permissions:
   contents: read
 
 jobs:
   build-macos:
+    if: ${{ (inputs.platforms || 'all') == 'all' || inputs.platforms == 'macos' }}
     strategy:
       matrix:
         include:
@@ -140,6 +145,7 @@ jobs:
           if-no-files-found: error
 
   build-windows:
+    if: ${{ (inputs.platforms || 'all') == 'all' || inputs.platforms == 'windows' }}
     runs-on: windows-latest
     permissions:
       contents: read
@@ -182,6 +188,7 @@ jobs:
               --disable-iconv \
               --enable-static \
               --disable-shared \
+              --enable-d3d11va \
               --enable-mediafoundation \
               --extra-ldflags="-static"
             make -j"$(nproc)"
