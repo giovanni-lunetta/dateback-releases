@@ -25,44 +25,40 @@ This software uses the following third-party components:
 --------------------------------------------------------------------------------
 FFmpeg
 --------------------------------------------------------------------------------
-This software bundles three platform-specific FFmpeg binaries, a multimedia
-framework licensed under the GNU General Public License:
-- macOS Apple Silicon (mac-arm64): FFmpeg 8.1.1 — GNU General Public License
-  version 3.0 or later (GPL-3.0-or-later, built with --enable-gpl --enable-version3)
-- macOS Intel (mac-x64): FFmpeg 8.1 — GNU General Public License version 2.0
-  or later (GPL-2.0-or-later, built with --enable-gpl)
-- Windows x64 (win-x64): FFmpeg 8.1.1 — GNU General Public License version 3.0
-  or later (GPL-3.0-or-later, built with --enable-gpl --enable-version3)
+This software bundles three platform-specific FFmpeg 8.1.1 binaries, a
+multimedia framework licensed under the GNU Lesser General Public License
+version 2.1 or later (LGPL-2.1-or-later):
+- macOS Apple Silicon (mac-arm64): FFmpeg 8.1.1 — LGPL-2.1-or-later
+  (built with --disable-gpl --disable-nonfree --disable-version3 --enable-videotoolbox)
+- macOS Intel (mac-x64): FFmpeg 8.1.1 — LGPL-2.1-or-later
+  (built with --disable-gpl --disable-nonfree --disable-version3 --enable-videotoolbox)
+- Windows x64 (win-x64): FFmpeg 8.1.1 — LGPL-2.1-or-later
+  (built with --disable-gpl --disable-nonfree --disable-version3 --enable-mediafoundation)
 
 FFmpeg is a trademark of Fabrice Bellard, originator of the FFmpeg project.
 
-The bundled FFmpeg binaries are configured with GPL-licensed codecs and
-statically linked third-party libraries, including:
-- libx264 (H.264 encoder) - GPL-2.0-or-later
-- libx265 (HEVC encoder) - GPL-2.0-or-later
-
 FFmpeg Source Code:
-- https://github.com/FFmpeg/FFmpeg (tags: n8.1.1, n8.1)
+- https://ffmpeg.org/releases/ffmpeg-8.1.1.tar.xz
+- https://github.com/FFmpeg/FFmpeg (tag: n8.1.1)
 FFmpeg Legal Information: https://ffmpeg.org/legal.html
 
 Source package hosted at:
 https://dateback.app/licenses/ffmpeg-source.zip
-SHA256: 5d34778f9198a2ea1e128f204ac1deb824520cd995784fdb57955d74e4fb4343
+SHA256: 91a9aaef516fabed7a5ac08d516e506a5dd880e8f9feb66295535108c86a18f6
 
-GPL WRITTEN OFFER:
+LGPL WRITTEN OFFER:
 For at least three years from distribution, DateBack will provide the complete
-corresponding source code for the bundled GPL components on request. Send
+corresponding source code for the bundled FFmpeg binaries on request. Send
 source requests to support@dateback.app. The same source package is also
 available at the URL above.
 
-The GPL license texts are included in this distribution at:
-- licenses/GPL-3.0.txt (https://www.gnu.org/licenses/gpl-3.0.html)
-- licenses/GPL-2.0.txt (https://www.gnu.org/licenses/old-licenses/gpl-2.0.html)
+The LGPL license text is included in this distribution at:
+- licenses/LGPL-2.1.txt (https://www.gnu.org/licenses/old-licenses/lgpl-2.1.html)
 
-GPL NOTICE:
+LGPL NOTICE:
 FFmpeg is distributed WITHOUT ANY WARRANTY; without even the implied warranty
-of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU General
-Public License for more details.
+of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU Lesser
+General Public License for more details.
 
 --------------------------------------------------------------------------------
 Electron

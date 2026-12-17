@@ -7,53 +7,37 @@ This application incorporates third-party software. The following notices apply:
 ================================================================================
 FFmpeg
 ================================================================================
-Licenses (per bundled binary):
-  - macOS arm64 (8.1.1): GNU General Public License v3.0 or later (GPL-3.0-or-later,
-    built with --enable-gpl --enable-version3)
-  - macOS x64   (8.1):   GNU General Public License v2.0 or later (GPL-2.0-or-later,
-    built with --enable-gpl)
-  - Windows x64 (8.1.1): GNU General Public License v3.0 or later (GPL-3.0-or-later,
-    built with --enable-gpl --enable-version3)
-Versions: 8.1.1 (macOS arm64) / 8.1 (macOS x64) / 8.1.1 (Windows x64)
+License (all three bundled binaries):
+  GNU Lesser General Public License v2.1 or later (LGPL-2.1-or-later)
+  Built from unmodified FFmpeg 8.1.1 source with --disable-gpl --disable-nonfree
+  --disable-version3 --disable-autodetect (no third-party GPL/LGPL libraries):
+  - macOS arm64 (8.1.1): --enable-videotoolbox --enable-audiotoolbox --enable-zlib --enable-bzlib
+  - macOS x64   (8.1.1): --enable-videotoolbox --enable-audiotoolbox --enable-zlib --enable-bzlib
+  - Windows x64 (8.1.1): --enable-d3d11va --enable-mediafoundation
+Version: 8.1.1 (macOS arm64, macOS x64, Windows x64)
 Copyright: (c) 2000-2026 the FFmpeg developers
-Source: https://www.martin-riedl.de (macOS static builds) / https://www.gyan.dev/ffmpeg/builds/ (Windows static builds)
 Homepage: https://ffmpeg.org
 
-All three bundled FFmpeg binaries are configured with GPL-licensed codecs and
-statically linked third-party libraries, including:
-  - libx264 (H.264/AVC encoder) - GPL-2.0-or-later
-  - libx265 (HEVC/H.265 encoder) - GPL-2.0-or-later
-  - Additional statically linked libraries per platform build configuration
-    (e.g., libxml2, freetype, fontconfig, harfbuzz, snappy, srt, vmaf, libass,
-    zimg, aom, dav1d, openh264, openjpeg, rav1e, svtav1, vpx, vvenc, webp,
-    mp3lame, opus, vorbis, theora, and on Windows gnutls, xvid, vidstab,
-    rubberband, opencore-amr, etc.).
-
 Source Code:
-  arm64   (8.1.1):                   https://github.com/FFmpeg/FFmpeg (tag: n8.1.1)
-  x64/mac (8.1):                     https://github.com/FFmpeg/FFmpeg (tag: n8.1)
-  x64/win (8.1.1):                   https://github.com/FFmpeg/FFmpeg (tag: n8.1.1)
-License Texts:
-  - See licenses/GPL-3.0.txt in this application bundle (macOS arm64, Windows x64)
-  - See licenses/GPL-2.0.txt in this application bundle (macOS x64)
+  FFmpeg 8.1.1: https://ffmpeg.org/releases/ffmpeg-8.1.1.tar.xz (tag: n8.1.1)
+License Text:
+  - See licenses/LGPL-2.1.txt in this application bundle
 
 SOURCE PACKAGE:
 Download: https://dateback.app/licenses/ffmpeg-source.zip
-SHA256: 5d34778f9198a2ea1e128f204ac1deb824520cd995784fdb57955d74e4fb4343
-Note: The current hosted archive contains FFmpeg source and build information.
-Complete Corresponding Source for all statically linked third-party libraries
-in the pre-built FFmpeg binaries is provided on request under the GPL Written
-Offer below (and tracked for consolidation in the release process).
+SHA256: 91a9aaef516fabed7a5ac08d516e506a5dd880e8f9feb66295535108c86a18f6
+Contents: ffmpeg-8.1.1.tar.xz, ffmpeg-8.1.1.tar.xz.asc, LGPL-2.1.txt, and
+BUILD_INFO files for all three platform builds.
 
-GPL WRITTEN OFFER:
+LGPL WRITTEN OFFER:
 For at least three years from distribution, DateBack will provide the complete
-corresponding source code for the bundled GPL components on request. Send
+corresponding source code for the bundled FFmpeg binaries on request. Send
 source requests to support@dateback.app. The same source package is also
 available at the URL above.
 
 FFmpeg is distributed WITHOUT ANY WARRANTY; without even the implied warranty
-of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU General
-Public License for more details.
+of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU Lesser
+General Public License for more details.
 
 ================================================================================
 Electron
